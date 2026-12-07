@@ -44,9 +44,15 @@ const w = await store.begin("smollm2-q8", "model.gguf");
 w.handle.write(bytes, { at: 0 });
 await w.commit({ bytes: bytes.length, sha256, from: { repo, revision }, recipe: "Q8_0", by: "my-app" });
 
-const { models, refused, uncommitted } = await store.list();
+const { models, adapters, refused, uncommitted } = await store.list();
 const { record, file } = await store.get("smollm2-q8");
 ```
+
+A LoRA adapter made on the device is kept the same way, as a record of its own kind: `beginAdapter(name)` takes the
+name, `file(name)` gives a handle for each of its two files (`adapter_config.json`, `adapter_model.safetensors`), and
+`commit` records each file's size and sha256 with the base it was trained on (the repo as the Hub's listing names it,
+and the commit). `list()` names adapters in `adapters`, `getAdapter(name)` reads one, `get(name)` refuses one by name,
+and `remove(name)` removes either. A record of a kind this reader does not know is refused by name, never misread.
 
 A model is listed only once it is committed: a write that was aborted is gone, and one that a closed tab left half
 done is not a model. `list` names it in `uncommitted`, since it still holds disk, and `remove` or the next `begin`
@@ -56,7 +62,7 @@ cannot be named `model.json`, the record's name. Each record is read back as unt
 malformed, or does not match its file is refused by name, and `list` reports it in `refused` with the reason. Names
 are 1 to 128 letters, digits, `.`, `_` or `-`, not starting with `.`.
 
-A page that only reads made models opens `MadeModels.reader()` (`get`, `list` and `kept` alone), which needs no file
+A page that only reads made models opens `MadeModels.reader()` (`get`, `getAdapter`, `read`, `list` and `kept` alone), which needs no file
 moves or Web Locks and creates nothing. `kept(name)` says whether a model of that name is kept, without reading its
 record. A kept file is read like a Hub file: `blobRange(file, name, length, start)` for a span,
 `streamBlob(file, name, options)` for the whole of it a piece at a time, held to the record's size before the first

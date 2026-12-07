@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { BodyPastSize, CACHE_NAME, LISTING_CAP, blobRange, fetchFile, fetchListing, fetchRange, listingUrl, streamBlob, streamFile, type FetchOptions, type Hasher, type StreamOptions } from "../../src/hub";
+import { BASE_TEXT_FILES, BodyPastSize, CACHE_NAME, GENERATION_CONFIG, LISTING_CAP, TOKENIZER_FILES, blobRange, fetchFile, fetchListing, fetchRange, isCached, keepListing, listingUrl, streamBlob, streamFile, type FetchOptions, type Hasher, type StreamOptions } from "../../src/hub";
 import { ModelsError } from "../../src/errors";
-import { PART_POLICY_URL } from "../../src/parted";
+import { PART_POLICY_URL, partUrl, writeIndex } from "../../src/parted";
 import { FakeCaches, FakeFetch } from "./fake-fetch";
 
 const BASE = "http://hub.test";
@@ -990,5 +990,71 @@ describe("a kept file read as a Blob", () => {
     expect([...(await blobRange(b, "m.gguf", 3, 7))]).toEqual([8, 9, 10]);
     const e = await rejection(blobRange(b, "m.gguf", 4, 8));
     expect([e.kind, e.message]).toEqual(["validate", "m.gguf: bytes 8 to 12 are past its 10 bytes"]);
+  });
+});
+
+describe("a listing at a commit", () => {
+  const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+  const AT = `${BASE}/api/models/org/model/revision/${COMMIT}?blobs=true`;
+  const LISTED = new TextEncoder().encode('{"id":"org/model","sha":"' + COMMIT + '","siblings":[]}');
+
+  it("a_pinned_listing_at_a_commit_is_read_from_the_cache_with_no_request", async () => {
+    expect(await keepListing("org/model", COMMIT, LISTED, { hubBaseUrl: BASE })).toBe(true);
+    expect(caches.stores.get(CACHE_NAME)?.entries.has(AT)).toBe(true);
+    const got = await fetchListing("org/model", COMMIT, { hubBaseUrl: BASE, offline: false, pinned: true });
+    expect(got).toMatchObject({ source: "cache", bytes: LISTED });
+    expect(ff.calls).toHaveLength(0);
+  });
+
+  it("a_pinned_listing_missing_from_the_cache_is_asked_of_the_hub_and_cached", async () => {
+    ff.routes.set(AT, { chunks: [LISTED] });
+    expect(await fetchListing("org/model", COMMIT, { hubBaseUrl: BASE, offline: false, pinned: true })).toMatchObject({ source: "network" });
+    expect(await fetchListing("org/model", COMMIT, { hubBaseUrl: BASE, offline: false, pinned: true })).toMatchObject({ source: "cache" });
+    expect(ff.calls).toHaveLength(1);
+  });
+
+  it("pinned_with_a_branch_name_is_refused", async () => {
+    const e = await rejection(fetchListing("org/model", "main", { hubBaseUrl: BASE, offline: false, pinned: true }));
+    expect(e.kind).toBe("request");
+    expect(e.message).toContain('"main"');
+    expect(await rejection(keepListing("org/model", "main", LISTED, { hubBaseUrl: BASE }))).toMatchObject({ kind: "request" });
+  });
+});
+
+describe("isCached", () => {
+  const o = { hubBaseUrl: BASE };
+  const at = () => isCached("org/model", "main", "model.safetensors", o);
+
+  it("is_false_for_nothing_and_true_for_a_whole_entry", async () => {
+    expect(await at()).toBe(false);
+    ff.routes.set(URL_A, { chunks: [BYTES] });
+    await get();
+    expect(await at()).toBe(true);
+  });
+
+  it("is_true_for_every_part_and_false_for_a_missing_part", async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await writeIndex(cache as unknown as Cache, URL_A, 10, 4, {});
+    for (const i of [0, 1, 2]) await cache.put(partUrl(URL_A, 4, i), new Response(BYTES.slice(i * 4, i * 4 + 4)));
+    expect(await at()).toBe(true);
+    await cache.delete(partUrl(URL_A, 4, 1));
+    expect(await at()).toBe(false);
+  });
+
+  it("is_false_for_an_absence_marker", async () => {
+    ff.routes.set(URL_A, { status: 404 });
+    await rejection(fetchFile("org/model", "main", "model.safetensors", opts({ rememberAbsent: true })));
+    expect(caches.size()).toBeGreaterThan(0);
+    expect(await at()).toBe(false);
+  });
+});
+
+describe("the base files a text load reads", () => {
+  it("start_with_config_and_hold_the_tokenizer_files_and_generation_config_once", () => {
+    const names = BASE_TEXT_FILES.map((f) => f.file);
+    expect(names[0]).toBe("config.json");
+    for (const t of [...TOKENIZER_FILES, GENERATION_CONFIG]) expect(names.filter((n) => n === t), t).toHaveLength(1);
+    expect(new Set(names).size).toBe(names.length);
+    for (const f of BASE_TEXT_FILES) expect(f.cap, f.file).toBeGreaterThan(0);
   });
 });

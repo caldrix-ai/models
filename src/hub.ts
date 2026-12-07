@@ -894,6 +894,79 @@ export async function fetchRange(
 /** The most listing bytes read: equal to the host's `caldrix_web::listing::LISTING_CAP` (256 << 10), so the host is never handed more than it accepts. */
 export const LISTING_CAP = 262144;
 
+/**
+ * The tokenizer files a text load reads: the tokenizer (`tokenizer.json`, else `tokenizer.model`,
+ * else the slow-BPE pair `vocab.json` and `merges.txt`, with `added_tokens.json` read only beside one
+ * of the last two), its config and template, and `special_tokens_map.json`.
+ */
+export const TOKENIZER_FILES = [
+  "tokenizer.json",
+  "tokenizer.model",
+  "vocab.json",
+  "merges.txt",
+  "added_tokens.json",
+  "tokenizer_config.json",
+  "chat_template.jinja",
+  "special_tokens_map.json",
+] as const;
+/** The optional file whose `eos_token_id` joins a loaded model's stop set. */
+export const GENERATION_CONFIG = "generation_config.json";
+/** The most bytes of a config file read: `generation_config.json` is held to it. */
+export const GENERATION_CONFIG_CAP = 4194304;
+
+const MIB = 1024 * 1024;
+/**
+ * The small files a text load of a base model reads, `config.json` first, each with the most bytes of
+ * it a load reads: what a load asks for of a repo it lists (the weight files are chosen apart). A
+ * caller that fetches a base ahead of a load (to train on it, say) caches these so the load finds them.
+ */
+export const BASE_TEXT_FILES: readonly { file: string; cap: number }[] = [
+  { file: "config.json", cap: MIB },
+  { file: "tokenizer.json", cap: 64 * MIB },
+  { file: "tokenizer.model", cap: 64 * MIB },
+  { file: "vocab.json", cap: 64 * MIB },
+  { file: "merges.txt", cap: 64 * MIB },
+  { file: "added_tokens.json", cap: 16 * MIB },
+  { file: "tokenizer_config.json", cap: 16 * MIB },
+  { file: "chat_template.jinja", cap: 256 * 1024 },
+  { file: "special_tokens_map.json", cap: 16 * MIB },
+  { file: GENERATION_CONFIG, cap: GENERATION_CONFIG_CAP },
+];
+
+const COMMIT = /^[0-9a-f]{40}$/;
+const notCommit = (revision: string | null): ModelsError =>
+  new ModelsError("request", `a listing is kept and read pinned only at a commit (40 lowercase hex digits), not ${JSON.stringify(revision)}`);
+
+/**
+ * Caches a repo's listing bytes under its URL at `commit`, where a pinned {@link fetchListing} reads
+ * them: a listing at a commit does not change. False when the cache refused it.
+ */
+export async function keepListing(repo: string, commit: string, bytes: Uint8Array, o: Pick<FetchOptions, "hubBaseUrl">): Promise<boolean> {
+  if (!COMMIT.test(commit)) throw notCommit(commit);
+  if (bytes.byteLength > LISTING_CAP) throw new ModelsError("validate", `the Hub listing of ${repo} passed the 256 KiB (${LISTING_CAP}-byte) cap`);
+  const url = listingUrl(repo, commit, o.hubBaseUrl);
+  const cache = await openCache(`the Hub listing of ${repo}`);
+  try {
+    await cache.put(url, new Response(new Uint8Array(bytes)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `file` of `repo` at `revision` is in the cache whole: one entry, or every part its index
+ * names. A remembered absence is not the file.
+ */
+export async function isCached(repo: string, revision: string, file: string, o: Pick<FetchOptions, "hubBaseUrl">): Promise<boolean> {
+  const url = resolveUrl(repo, revision, file, o.hubBaseUrl);
+  const cache = await openCache(file);
+  const hit = await match(cache, url, file);
+  if (hit) return hit.headers.get(ABSENT_HEADER) !== "1";
+  const parts = await matchIndex(cache, url, file);
+  return parts !== undefined && (await partsPresent(cache, url, parts, file));
+}
+
 export interface FetchedListing {
   bytes: Uint8Array<ArrayBuffer>;
   source: "cache" | "network";
@@ -901,16 +974,32 @@ export interface FetchedListing {
 
 /**
  * Fetch a repo's Hub listing. The cache serves it offline only: online the Hub is always asked, so a
- * stale listing never outlives a connection. The body is read under `LISTING_CAP` and cached only whole.
+ * stale listing never outlives a connection; but for `pinned`, a listing at a commit. The body is read under `LISTING_CAP` and cached only whole.
  */
 export async function fetchListing(
   repo: string,
   revision: string | null,
-  o: Pick<FetchOptions, "hubBaseUrl" | "offline" | "signal">,
+  o: Pick<FetchOptions, "hubBaseUrl" | "offline" | "signal"> & {
+    /**
+     * `revision` is a commit: a listing cached at it is read with no request, online too (a listing at
+     * a commit does not change); a miss asks the Hub. Any other revision is refused.
+     */
+    pinned?: boolean;
+  },
 ): Promise<FetchedListing> {
+  if (o.pinned && (revision === null || !COMMIT.test(revision))) throw notCommit(revision);
   const url = listingUrl(repo, revision, o.hubBaseUrl);
   const what = `the Hub listing of ${repo}`;
   const cache = await openCache(what);
+  if (o.pinned && !o.offline) {
+    let hit: Response | undefined;
+    try {
+      hit = await cache.match(url);
+    } catch (e) {
+      throw new ModelsError("backend", `reading ${what} from the cache failed: ${reason(e)}`);
+    }
+    if (hit) return { bytes: new Uint8Array(await hit.arrayBuffer()), source: "cache" };
+  }
   if (o.offline) {
     let hit: Response | undefined;
     try {

@@ -3,6 +3,17 @@
 Format after [Keep a Changelog](https://keepachangelog.com/); versions are independent semver, tagged
 `models-js-v<version>`.
 
+## 0.3.0 — unreleased
+
+### Added
+
+- Made adapters in `MadeModels`: `beginAdapter(name)` writes a LoRA adapter's files under one commit, with a record of
+  `kind: "adapter"` (each file's size and sha256, the base's repo and commit); `list()` names them in `adapters`,
+  `getAdapter(name)` and `read(name)` read one, `remove(name)` removes it. `get(name)` refuses an adapter by name, and a
+  record of a kind the reader does not know is refused by name.
+- `BASE_TEXT_FILES`, the small files a text load of a base reads, with their caps; `keepListing` and `isCached`; and
+  `fetchListing`'s `pinned` option, which reads a listing at a commit from the cache first.
+
 ## 0.2.1 — 2026-11-24
 
 ### Added

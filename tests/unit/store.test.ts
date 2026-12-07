@@ -188,7 +188,7 @@ describe("MadeModels", () => {
     const dir = await (await madeDir(fake)).getDirectoryHandle("cut", { create: true });
     (await dir.getFileHandle("cut.gguf", { create: true })).data = new Uint8Array([1, 2, 3]);
     (await dir.getFileHandle(".model.json.partial", { create: true })).data = new TextEncoder().encode('{"name":"cut","fi');
-    expect(await store.list()).toEqual({ models: [], refused: [], uncommitted: ["cut"] });
+    expect(await store.list()).toEqual({ models: [], adapters: [], refused: [], uncommitted: ["cut"] });
     await expect(store.get("cut")).rejects.toMatchObject({ kind: "request", message: 'no model named "cut" is kept' });
     const w = await store.begin("cut", "cut.gguf");
     w.handle.write(new Uint8Array([9]), { at: 0 });
@@ -256,7 +256,7 @@ describe("MadeModels.reader", () => {
   it("a_reader_of_a_site_that_kept_nothing_creates_nothing_and_knows_no_model", async () => {
     const { fake, root } = fakeRoot();
     const r = await MadeModels.reader(root);
-    expect(await r.list()).toEqual({ models: [], refused: [], uncommitted: [] });
+    expect(await r.list()).toEqual({ models: [], adapters: [], refused: [], uncommitted: [] });
     const e = await refusal(r.get("qwen3-q8"));
     expect([e.kind, e.message]).toEqual(["request", 'no model named "qwen3-q8" is kept']);
     expect([...fake.children.keys()]).toEqual([]);
@@ -301,5 +301,121 @@ describe("MadeModels.reader", () => {
     } finally {
       Object.defineProperty(globalThis, "navigator", { value: saved, configurable: true, writable: true });
     }
+  });
+});
+
+describe("made adapters", () => {
+  const CONFIG = new Uint8Array([1, 2, 3]);
+  const MODEL = new Uint8Array([4, 5, 6, 7, 8]);
+  const hex = async (b: Uint8Array): Promise<string> =>
+    Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", b as Uint8Array<ArrayBuffer>)), (x) => x.toString(16).padStart(2, "0")).join("");
+  const BASE = { repo: "acme/tiny-gqa", revision: "0123456789abcdef0123456789abcdef01234567" };
+
+  async function adapter(store: MadeModels, name = "a1") {
+    const w = await store.beginAdapter(name);
+    (await w.file("adapter_config.json")).write(CONFIG, { at: 0 });
+    (await w.file("adapter_model.safetensors")).write(MODEL, { at: 0 });
+    return w.commit({
+      files: [
+        { file: "adapter_config.json", bytes: CONFIG.length, sha256: await hex(CONFIG) },
+        { file: "adapter_model.safetensors", bytes: MODEL.length, sha256: await hex(MODEL) },
+      ],
+      base: BASE,
+      recipe: "--steps 3",
+      by: "tunix.js 0.3.0",
+    });
+  }
+
+  it("an_adapter_is_written_listed_read_back_and_removed", async () => {
+    const { root } = fakeRoot();
+    const store = await MadeModels.open(root);
+    const rec = await adapter(store);
+    expect(rec.kind).toBe("adapter");
+    expect(rec.name).toBe("a1");
+    const l = await store.list();
+    expect(l.adapters).toEqual([rec]);
+    expect(l.models).toEqual([]);
+    expect(l.refused).toEqual([]);
+    const got = await store.getAdapter("a1");
+    expect(got.record).toEqual(rec);
+    expect(got.files.get("adapter_model.safetensors")!.size).toBe(5);
+    expect(new Uint8Array(await got.files.get("adapter_config.json")!.arrayBuffer())).toEqual(CONFIG);
+    expect((await store.read("a1")).kind).toBe("adapter");
+    expect(await store.kept("a1")).toBe(true);
+    await store.remove("a1");
+    expect((await refusal(store.getAdapter("a1"))).missing).toBe("not-found");
+  });
+
+  it("a_model_record_still_reads_as_a_model", async () => {
+    const { root } = fakeRoot();
+    const store = await MadeModels.open(root);
+    await made(store);
+    expect((await store.read("qwen3-q8")).kind).toBe("model");
+    expect((await store.list()).adapters).toEqual([]);
+  });
+
+  it("get_refuses_an_adapter_by_name", async () => {
+    const { root } = fakeRoot();
+    const store = await MadeModels.open(root);
+    await adapter(store);
+    expect((await refusal(store.get("a1"))).message).toContain("is an adapter");
+    expect((await refusal(store.getAdapter("missing"))).missing).toBe("not-found");
+  });
+
+  it("a_hostile_adapter_record_is_refused_by_name", async () => {
+    const { fake, root } = fakeRoot();
+    const store = await MadeModels.open(root);
+    const hostile: [string, (r: Record<string, unknown>) => Record<string, unknown>, string][] = [
+      ["no-files", (r) => ({ ...r, files: undefined }), "has no files"],
+      ["other-file", (r) => ({ ...r, files: [(r.files as object[])[0], { file: "x.bin", bytes: 5, sha256: "b".repeat(64) }] }), "names the file"],
+      ["other-size", (r) => ({ ...r, files: [(r.files as object[])[0], { ...(r.files as object[])[1], bytes: 6 }] }), "has 5 bytes but its record says 6"],
+      ["bad-sha", (r) => ({ ...r, files: [(r.files as object[])[0], { ...(r.files as object[])[1], sha256: "XYZ" }] }), "SHA-256"],
+      ["bad-commit", (r) => ({ ...r, base: { repo: "acme/x", revision: "main" } }), "commit"],
+      ["lora", (r) => ({ ...r, kind: "lora" }), 'is of a kind this reader does not know: "lora"'],
+    ];
+    for (const [name, change] of hostile) {
+      await adapter(store, name);
+      const file = ((await madeDir(fake)).children.get(name) as FakeDir).children.get("model.json") as FakeFile;
+      file.data = new TextEncoder().encode(JSON.stringify(change(JSON.parse(new TextDecoder().decode(file.data)) as Record<string, unknown>)));
+    }
+    const { adapters, refused } = await store.list();
+    expect(adapters).toEqual([]);
+    for (const [name, , words] of hostile) {
+      const r = refused.find((x) => x.name === name);
+      expect(r, name).toBeDefined();
+      expect(r!.why, name).toContain(words);
+    }
+  });
+
+  it("a_commit_whose_file_size_differs_from_its_record_aborts", async () => {
+    const { fake, root } = fakeRoot();
+    const store = await MadeModels.open(root);
+    const w = await store.beginAdapter("short");
+    (await w.file("adapter_config.json")).write(CONFIG, { at: 0 });
+    (await w.file("adapter_model.safetensors")).write(MODEL, { at: 0 });
+    await refusal(
+      w.commit({
+        files: [
+          { file: "adapter_config.json", bytes: CONFIG.length, sha256: await hex(CONFIG) },
+          { file: "adapter_model.safetensors", bytes: 9, sha256: await hex(MODEL) },
+        ],
+        base: BASE,
+        recipe: "--steps 3",
+        by: "tunix.js 0.3.0",
+      }),
+    );
+    expect((await madeDir(fake)).children.has("short")).toBe(false);
+  });
+
+  it("begin_adapter_of_a_kept_or_busy_name_is_refused", async () => {
+    const { root } = fakeRoot();
+    const store = await MadeModels.open(root);
+    await adapter(store);
+    expect((await refusal(store.beginAdapter("a1"))).message).toContain("already kept");
+    await made(store, "m1");
+    expect((await refusal(store.beginAdapter("m1"))).message).toContain("already kept");
+    const w = await store.beginAdapter("busy");
+    expect((await refusal(store.beginAdapter("busy"))).message).toContain("being written elsewhere");
+    await w.abort();
   });
 });

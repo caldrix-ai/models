@@ -1,13 +1,19 @@
 export { ModelsError, type ModelsKind } from "./errors";
 export {
+  BASE_TEXT_FILES,
   BodyPastSize,
   CACHE_NAME,
+  GENERATION_CONFIG,
+  GENERATION_CONFIG_CAP,
   LISTING_CAP,
   StaleCache,
+  TOKENIZER_FILES,
   blobRange,
   fetchFile,
   fetchListing,
   fetchRange,
+  isCached,
+  keepListing,
   listingUrl,
   streamBlob,
   streamFile,
@@ -18,4 +24,18 @@ export {
   type StreamOptions,
   type StreamedFile,
 } from "./hub";
-export { MadeModels, RECORD_CAP, STORE, type MadeRecord, type MadeWrite, type SyncHandle } from "./store";
+export {
+  ADAPTER_FILES,
+  MadeModels,
+  RECORD_CAP,
+  STORE,
+  type Listed,
+  type MadeAdapterRecord,
+  type MadeAdapterWrite,
+  type MadeEntry,
+  type MadeFile,
+  type MadeRecord,
+  type MadeWrite,
+  type Reader,
+  type SyncHandle,
+} from "./store";

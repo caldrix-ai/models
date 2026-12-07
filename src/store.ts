@@ -35,6 +35,47 @@ export interface MadeRecord {
   by: string;
 }
 
+/** One file of a made adapter, as its record names it. */
+export interface MadeFile {
+  file: string;
+  /** Its size in bytes. */
+  bytes: number;
+  /** Its SHA-256, 64 lowercase hex digits. */
+  sha256: string;
+}
+
+/** What the store records of a LoRA adapter made on the device: its files, and the base it adapts. */
+export interface MadeAdapterRecord {
+  kind: "adapter";
+  /** The adapter's name: its directory's name. */
+  name: string;
+  /** `adapter_config.json`, then `adapter_model.safetensors`. */
+  files: MadeFile[];
+  /** The Hub repo, as its listing names it, and the commit the adapter was trained on. */
+  base: { repo: string; revision: string };
+  /** How it was made (the training settings). */
+  recipe: string;
+  /** What made it. */
+  by: string;
+}
+
+/** The files a made adapter holds, in its record's order. */
+export const ADAPTER_FILES = ["adapter_config.json", "adapter_model.safetensors"] as const;
+
+/** An adapter being written: each file through its own handle, then `commit` or `abort`. */
+export interface MadeAdapterWrite {
+  readonly name: string;
+  /** The handle of `file` (one of {@link ADAPTER_FILES}), opened on first use. */
+  file(file: string): Promise<SyncHandle>;
+  commit(fields: Omit<MadeAdapterRecord, "kind" | "name">): Promise<MadeAdapterRecord>;
+  abort(): Promise<void>;
+}
+
+/** A kept entry as `read` gives it: a made model with its file, or a made adapter with its files. */
+export type MadeEntry =
+  | { kind: "model"; record: MadeRecord; file: File }
+  | { kind: "adapter"; record: MadeAdapterRecord; files: Map<string, File> };
+
 /** A model being written: write its bytes through `handle`, then `commit` or `abort`. */
 export interface MadeWrite {
   readonly name: string;
@@ -106,6 +147,7 @@ const RECORD_PARTIAL = ".model.json.partial";
 const STRING_CAP = 1024;
 const SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+const COMMIT = /^[0-9a-f]{40}$/;
 
 const errName = (e: unknown): string | undefined =>
   typeof e === "object" && e !== null && "name" in e ? String((e as { name: unknown }).name) : undefined;
@@ -160,12 +202,12 @@ export class MadeModels {
   }
 
   /**
-   * The store to read only (`get`, `list`): with no `root`, the browser's private file system, refused by
+   * The store to read only (`get`, `getAdapter`, `read`, `list`): with no `root`, the browser's private file system, refused by
    * name where the browser lacks it. It needs neither `FileSystemFileHandle.move` nor Web Locks (without
    * them a name being written in another tab may be listed as uncommitted), and creates nothing: a site
    * that kept no model has none.
    */
-  static async reader(root?: FileSystemDirectoryHandle): Promise<Pick<MadeModels, "get" | "list">> {
+  static async reader(root?: FileSystemDirectoryHandle): Promise<Reader> {
     const browserLocks = (globalThis as { navigator?: { locks?: Locks } }).navigator?.locks;
     const locks: Locks = typeof browserLocks?.request === "function" ? browserLocks : REALM_LOCKS;
     let dir: DirH;
@@ -214,18 +256,23 @@ export class MadeModels {
     }
   }
 
-  private async begun(name: string, file: string, release: () => void): Promise<MadeWrite> {
-    const partial = `.${file}.partial`;
+  /** Clears what an uncommitted write left under `name` (refusing a kept name) and makes its directory. */
+  private async fresh(name: string): Promise<DirH> {
     const old = await this.child(name);
     if (old) {
       if (await has(old, RECORD)) throw new ModelsError("request", `a model named "${name}" is already kept; remove it first`);
-      if (await has(old, partial)) {
-        const probe = await lock(name, await old.getFileHandle(partial));
-        probe.close();
+      // A partial another tab or worker still writes holds its handle's lock: probing it refuses.
+      for await (const [entry, h] of old.entries()) {
+        if (h.kind === "file" && entry.endsWith(".partial")) (await lock(name, h)).close();
       }
       await this.dir.removeEntry(name, { recursive: true });
     }
-    const dir = await this.dir.getDirectoryHandle(name, { create: true });
+    return this.dir.getDirectoryHandle(name, { create: true });
+  }
+
+  private async begun(name: string, file: string, release: () => void): Promise<MadeWrite> {
+    const partial = `.${file}.partial`;
+    const dir = await this.fresh(name);
     const fh = await dir.getFileHandle(partial, { create: true });
     const handle = await lock(name, fh);
     let open = true;
@@ -265,15 +312,7 @@ export class MadeModels {
       done = true;
       try {
         await fh.move(file);
-        const rp = await dir.getFileHandle(RECORD_PARTIAL, { create: true });
-        const rh = await rp.createSyncAccessHandle();
-        try {
-          rh.write(new TextEncoder().encode(JSON.stringify(record)), { at: 0 });
-          rh.flush();
-        } finally {
-          rh.close();
-        }
-        await rp.move(RECORD);
+        await writeRecord(dir, record);
       } finally {
         release();
       }
@@ -283,12 +322,90 @@ export class MadeModels {
   }
 
   /**
+   * Starts writing the adapter `name`, its files through {@link MadeAdapterWrite.file}; refused as
+   * `begin` refuses a name, and cleared alike. Runs in a worker.
+   */
+  async beginAdapter(name: string): Promise<MadeAdapterWrite> {
+    segment("model name", name);
+    const release = await this.hold(name);
+    try {
+      return await this.begunAdapter(name, release);
+    } catch (e) {
+      release();
+      throw e;
+    }
+  }
+
+  private async begunAdapter(name: string, release: () => void): Promise<MadeAdapterWrite> {
+    const dir = await this.fresh(name);
+    const open = new Map<string, { fh: FileH; handle: SyncHandle }>();
+    let done = false;
+    const closeAll = (): void => {
+      for (const o of open.values()) o.handle.close();
+      open.clear();
+    };
+    const abort = async (): Promise<void> => {
+      if (done) return;
+      done = true;
+      closeAll();
+      try {
+        await this.dir.removeEntry(name, { recursive: true }).catch(() => undefined);
+      } finally {
+        release();
+      }
+    };
+    const file = async (f: string): Promise<SyncHandle> => {
+      if (done) throw new ModelsError("request", `the adapter "${name}" was already committed or aborted`);
+      if (!(ADAPTER_FILES as readonly string[]).includes(f)) {
+        throw new ModelsError("validate", `an adapter keeps ${ADAPTER_FILES.join(" and ")}, not ${JSON.stringify(f)}`);
+      }
+      const got = open.get(f);
+      if (got) return got.handle;
+      const fh = await dir.getFileHandle(`.${f}.partial`, { create: true });
+      const handle = await lock(name, fh);
+      open.set(f, { fh, handle });
+      return handle;
+    };
+    const commit = async (fields: Omit<MadeAdapterRecord, "kind" | "name">): Promise<MadeAdapterRecord> => {
+      if (done) throw new ModelsError("request", `the adapter "${name}" was already committed or aborted`);
+      let record: MadeAdapterRecord;
+      try {
+        record = checkAdapterRecord(name, { ...fields, kind: "adapter", name });
+        for (const f of record.files) {
+          const o = open.get(f.file);
+          if (!o) throw new ModelsError("validate", `the adapter "${name}" has no ${f.file} written`);
+          o.handle.flush();
+          const size = o.handle.getSize();
+          if (size !== f.bytes) {
+            throw new ModelsError("validate", `the adapter "${name}" has ${size} bytes of ${f.file} written but its record says ${f.bytes}`);
+          }
+        }
+      } catch (e) {
+        await abort();
+        throw e;
+      }
+      const moves = [...open.entries()];
+      closeAll();
+      done = true;
+      try {
+        for (const [f, o] of moves) await o.fh.move(f);
+        await writeRecord(dir, record);
+      } finally {
+        release();
+      }
+      return record;
+    };
+    return { name, file, commit, abort };
+  }
+
+  /**
    * Every committed model; every directory whose record the store refused, with why; and every name left
    * uncommitted (a write a closed tab or a failed commit left, holding disk until it is removed). A name
    * being written now is in none of them.
    */
-  async list(): Promise<{ models: MadeRecord[]; refused: { name: string; why: string }[]; uncommitted: string[] }> {
+  async list(): Promise<Listed> {
     const models: MadeRecord[] = [];
+    const adapters: MadeAdapterRecord[] = [];
     const refused: { name: string; why: string }[] = [];
     const uncommitted: string[] = [];
     for await (const [name, entry] of this.dir.entries()) {
@@ -302,14 +419,18 @@ export class MadeModels {
         continue;
       }
       try {
-        models.push((await this.get(name)).record);
+        const got = await this.read(name);
+        if (got.kind === "model") models.push(got.record);
+        else adapters.push(got.record);
       } catch (e) {
         refused.push({ name, why: e instanceof Error ? e.message : String(e) });
       }
     }
-    models.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const byName = (a: { name: string }, b: { name: string }): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    models.sort(byName);
+    adapters.sort(byName);
     uncommitted.sort();
-    return { models, refused, uncommitted };
+    return { models, adapters, refused, uncommitted };
   }
 
   /**
@@ -322,8 +443,11 @@ export class MadeModels {
     return dir !== undefined && (await has(dir, RECORD));
   }
 
-  /** The committed model `name`: its record, checked, and its file, held to the record's size. */
-  async get(name: string): Promise<{ record: MadeRecord; file: File }> {
+  /**
+   * The committed entry `name`, whichever its kind: its record, checked, and its files, each held to
+   * the record's size (the sha256 is the reader's to check as it reads the bytes).
+   */
+  async read(name: string): Promise<MadeEntry> {
     segment("model name", name);
     const dir = await this.child(name);
     if (!dir || !(await has(dir, RECORD))) throw new ModelsError("request", `no model named "${name}" is kept`, "not-found");
@@ -337,13 +461,38 @@ export class MadeModels {
     } catch {
       throw new ModelsError("validate", `the record of the model "${name}" is not JSON`);
     }
-    const record = checkRecord(name, parsed);
-    if (!(await has(dir, record.file))) throw new ModelsError("validate", `the model "${name}" has no file "${record.file}"`);
-    const file = await (await dir.getFileHandle(record.file)).getFile();
-    if (file.size !== record.bytes) {
-      throw new ModelsError("validate", `the model "${name}" has ${file.size} bytes but its record says ${record.bytes}`);
+    const kind = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>).kind : undefined;
+    const sized = async (file: string, bytes: number): Promise<File> => {
+      if (!(await has(dir, file))) throw new ModelsError("validate", `the model "${name}" has no file "${file}"`);
+      const f = await (await dir.getFileHandle(file)).getFile();
+      if (f.size !== bytes) {
+        const which = kind === "adapter" ? ` (${file})` : "";
+        throw new ModelsError("validate", `the model "${name}" has ${f.size} bytes but its record says ${bytes}${which}`);
+      }
+      return f;
+    };
+    if (kind === "adapter") {
+      const record = checkAdapterRecord(name, parsed);
+      const files = new Map<string, File>();
+      for (const f of record.files) files.set(f.file, await sized(f.file, f.bytes));
+      return { kind: "adapter", record, files };
     }
-    return { record, file };
+    const record = checkRecord(name, parsed);
+    return { kind: "model", record, file: await sized(record.file, record.bytes) };
+  }
+
+  /** The committed model `name`: its record, checked, and its file, held to the record's size. */
+  async get(name: string): Promise<{ record: MadeRecord; file: File }> {
+    const got = await this.read(name);
+    if (got.kind !== "model") throw new ModelsError("validate", `"${name}" is an adapter, not a model; read it with getAdapter`);
+    return { record: got.record, file: got.file };
+  }
+
+  /** The committed adapter `name`: its record, checked, and its files, each held to the record's size. */
+  async getAdapter(name: string): Promise<{ record: MadeAdapterRecord; files: Map<string, File> }> {
+    const got = await this.read(name);
+    if (got.kind !== "adapter") throw new ModelsError("validate", `"${name}" is a model, not an adapter; read it with get`);
+    return { record: got.record, files: got.files };
   }
 
   /** Deletes the model `name` (or what an uncommitted write left under it) and everything in its directory. */
@@ -409,6 +558,7 @@ function checkRecord(name: string, v: unknown): MadeRecord {
     if (typeof x !== "string" || x.length === 0 || x.length > STRING_CAP) throw bad(`has no ${k} of 1 to ${STRING_CAP} characters`);
     return x;
   };
+  if (r.kind !== undefined) throw bad(`is of a kind this reader does not know: ${JSON.stringify(r.kind)}`);
   if (r.name !== name) throw bad(`names ${JSON.stringify(r.name)}, not its directory`);
   const file = str("file", r.file);
   if (!SEGMENT.test(file)) throw bad(`names the file ${JSON.stringify(file)}, which the store does not keep`);
@@ -428,11 +578,66 @@ function checkRecord(name: string, v: unknown): MadeRecord {
   };
 }
 
+/** Checks an adapter's record read from (or about to be written to) the directory `name`, field by field. */
+function checkAdapterRecord(name: string, v: unknown): MadeAdapterRecord {
+  const bad = (why: string): ModelsError => new ModelsError("validate", `the record of the model "${name}" ${why}`);
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw bad("is not an object");
+  const r = v as Record<string, unknown>;
+  const str = (k: string, x: unknown): string => {
+    if (typeof x !== "string" || x.length === 0 || x.length > STRING_CAP) throw bad(`has no ${k} of 1 to ${STRING_CAP} characters`);
+    return x;
+  };
+  if (r.kind !== "adapter") throw bad(`is of a kind this reader does not know: ${JSON.stringify(r.kind)}`);
+  if (r.name !== name) throw bad(`names ${JSON.stringify(r.name)}, not its directory`);
+  if (!Array.isArray(r.files) || r.files.length !== ADAPTER_FILES.length) throw bad(`has no files: an adapter's are ${ADAPTER_FILES.join(" and ")}`);
+  const files = r.files.map((x: unknown, i): MadeFile => {
+    if (typeof x !== "object" || x === null || Array.isArray(x)) throw bad(`has no files: entry ${i} is not an object`);
+    const f = x as Record<string, unknown>;
+    if (f.file !== ADAPTER_FILES[i]) throw bad(`names the file ${JSON.stringify(f.file)} where an adapter keeps ${ADAPTER_FILES[i]}`);
+    if (typeof f.bytes !== "number" || !Number.isSafeInteger(f.bytes) || f.bytes < 0) throw bad(`has no size of ${ADAPTER_FILES[i]} that is a whole number of bytes`);
+    if (typeof f.sha256 !== "string" || !SHA256.test(f.sha256)) throw bad(`has no SHA-256 of ${ADAPTER_FILES[i]} of 64 lowercase hex digits`);
+    return { file: ADAPTER_FILES[i]!, bytes: f.bytes, sha256: f.sha256 };
+  });
+  const base = r.base;
+  if (typeof base !== "object" || base === null || Array.isArray(base)) throw bad("does not say what base it adapts");
+  const b = base as Record<string, unknown>;
+  const repo = str("base repo", b.repo);
+  if (typeof b.revision !== "string" || !COMMIT.test(b.revision)) throw bad(`names its base's revision ${JSON.stringify(b.revision)}, not a commit of 40 lowercase hex digits`);
+  return { kind: "adapter", name, files, base: { repo, revision: b.revision }, recipe: str("recipe", r.recipe), by: str("maker", r.by) };
+}
+
+/** Writes `record` as the directory's record: to a partial name, then moved onto `model.json` (the commit's last step). */
+async function writeRecord(dir: DirH, record: object): Promise<void> {
+  const rp = await dir.getFileHandle(RECORD_PARTIAL, { create: true });
+  const rh = await rp.createSyncAccessHandle();
+  try {
+    rh.write(new TextEncoder().encode(JSON.stringify(record)), { at: 0 });
+    rh.flush();
+  } finally {
+    rh.close();
+  }
+  await rp.move(RECORD);
+}
+
+/** What `list` gives. */
+export interface Listed {
+  models: MadeRecord[];
+  adapters: MadeAdapterRecord[];
+  refused: { name: string; why: string }[];
+  uncommitted: string[];
+}
+
+/** The store's reading calls. */
+export type Reader = Pick<MadeModels, "get" | "getAdapter" | "read" | "list">;
+
 /** The reader of a site that kept no model: nothing listed, every name not kept. */
-const EMPTY: Pick<MadeModels, "get" | "list"> = {
-  list: async () => ({ models: [], refused: [], uncommitted: [] }),
-  get: async (name: string) => {
-    segment("model name", name);
-    throw new ModelsError("request", `no model named "${name}" is kept`, "not-found");
-  },
+const notKept = async (name: string): Promise<never> => {
+  segment("model name", name);
+  throw new ModelsError("request", `no model named "${name}" is kept`, "not-found");
+};
+const EMPTY: Reader = {
+  list: async () => ({ models: [], adapters: [], refused: [], uncommitted: [] }),
+  get: notKept,
+  getAdapter: notKept,
+  read: notKept,
 };
