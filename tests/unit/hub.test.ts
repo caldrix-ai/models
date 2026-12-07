@@ -1058,3 +1058,72 @@ describe("the base files a text load reads", () => {
     for (const f of BASE_TEXT_FILES) expect(f.cap, f.file).toBeGreaterThan(0);
   });
 });
+
+describe("progress names where its bytes came from", () => {
+  const nodeHasher = (): Hasher => {
+    const h = createHash("sha256");
+    return { update: (b) => void h.update(b), finish: () => h.digest("hex") };
+  };
+  type Seen = Parameters<NonNullable<FetchOptions["onProgress"]>>[0];
+
+  it("fetch_file_reports_network_bytes_as_they_arrive_and_an_accepted_cached_copy_once", async () => {
+    ff.routes.set(URL_A, { chunks: [BYTES.slice(0, 4), BYTES.slice(4)], headers: { "content-length": "10" } });
+    const first: Seen[] = [];
+    await fetchFile("org/model", "main", "model.safetensors", opts({ onProgress: (p) => first.push(p) }));
+    expect(first.map((p) => [p.loaded, p.total, p.source])).toEqual([
+      [4, 10, "network"],
+      [10, 10, "network"],
+      [10, 10, "network"],
+    ]);
+    const second: Seen[] = [];
+    await fetchFile("org/model", "main", "model.safetensors", opts({ onProgress: (p) => second.push(p) }));
+    expect(second).toEqual([{ file: "model.safetensors", loaded: 10, total: 10, source: "cache" }]);
+    expect(ff.calls).toHaveLength(1);
+    // Under a pin, the copy is reported once it passed it.
+    const pinned: Seen[] = [];
+    await fetchFile("org/model", "main", "model.safetensors", opts({ sha256: await sha256Hex(BYTES), onProgress: (p) => pinned.push(p) }));
+    expect(pinned).toEqual([{ file: "model.safetensors", loaded: 10, total: 10, source: "cache" }]);
+  });
+
+  it("a_cached_copy_that_fails_its_pin_reports_nothing_and_the_refetch_reports_network", async () => {
+    ff.routes.set(URL_A, { chunks: [BYTES] });
+    await get();
+    const cache = await caches.open(CACHE_NAME);
+    const entry = caches.stores.get(CACHE_NAME)!.entries.get(URL_A)!;
+    const bad = BYTES.slice();
+    bad[0] ^= 0xff;
+    await cache.put(URL_A, new Response(bad, { headers: entry.headers }));
+    const seen: Seen[] = [];
+    await fetchFile("org/model", "main", "model.safetensors", opts({ sha256: await sha256Hex(BYTES), onProgress: (p) => seen.push(p) }));
+    expect(seen.map((p) => p.source)).toEqual(["network", "network"]);
+  });
+
+  it("stream_file_reports_a_cached_copys_delivering_read_as_cache", async () => {
+    ff.routes.set(URL_A, { chunks: [BYTES.slice(0, 4), BYTES.slice(4)], headers: { "content-length": "10" } });
+    const onChunk = () => undefined;
+    const run = async (extra: Partial<StreamOptions> = {}) => {
+      const seen: Seen[] = [];
+      const r = await streamFile("org/model", "main", "model.safetensors", { ...opts(extra), hasher: nodeHasher, onChunk, onProgress: (p) => seen.push(p) });
+      return { r, seen };
+    };
+    const net = await run();
+    expect(net.r.source).toBe("network");
+    expect(net.seen.every((p) => p.source === "network")).toBe(true);
+    // A whole entry: its size is not read ahead, so `total` is unknown; the last report has every byte.
+    for (const extra of [{}, { sha256: await sha256Hex(BYTES) }, { sha256: await sha256Hex(BYTES), singlePass: true }]) {
+      const hit = await run(extra);
+      expect(hit.r.source).toBe("cache");
+      expect(hit.seen.length).toBeGreaterThan(0);
+      expect(hit.seen.every((p) => p.source === "cache" && p.total === null && p.file === "model.safetensors")).toBe(true);
+      expect(hit.seen.at(-1)!.loaded).toBe(10);
+    }
+    expect(ff.calls).toHaveLength(1);
+  });
+
+  it("stream_blob_reports_store", async () => {
+    const seen: Seen[] = [];
+    await streamBlob(new Blob([BYTES]), "m.gguf", { hubBaseUrl: BASE, offline: false, hasher: nodeHasher, onChunk: () => undefined, onProgress: (p) => seen.push(p) });
+    expect(seen.at(-1)).toEqual({ file: "m.gguf", loaded: 10, total: 10, source: "store" });
+    expect(seen.every((p) => p.source === "store")).toBe(true);
+  });
+});

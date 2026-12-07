@@ -3,6 +3,20 @@
 Format after [Keep a Changelog](https://keepachangelog.com/); versions are independent semver, tagged
 `models-js-v<version>`.
 
+## 0.4.0 — unreleased
+
+### Added
+
+- Each progress report (`onProgress`) names where its bytes came from, `source`: `"network"`, `"cache"` or `"store"`
+  (`Progress`).
+
+### Changed
+
+- A file read from Cache Storage reports its progress too, as `"cache"`, where it reported none: `fetchFile` once, when
+  the copy was read and accepted (every byte of it), and `streamFile` as the copy is delivered (`total` is the size of
+  a copy kept as parts, `null` for one kept whole). A copy that fails its check reports nothing; the file is fetched
+  again and reports `"network"` from 0.
+
 ## 0.3.0 — 2026-12-07
 
 ### Added

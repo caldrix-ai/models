@@ -21,6 +21,7 @@ export {
   type FetchedFile,
   type FetchedListing,
   type Hasher,
+  type Progress,
   type StreamOptions,
   type StreamedFile,
 } from "./hub";

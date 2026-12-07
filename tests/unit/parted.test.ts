@@ -545,3 +545,19 @@ describe("a cached copy under a pin read once (singlePass)", () => {
     expect((await stream(once)).r.source).toBe("cache");
   });
 });
+
+describe("a copy kept as parts reports its progress as it is read", () => {
+  it("stream_file_reports_cache_with_the_indexs_size_as_total", async () => {
+    serve();
+    await stream();
+    const seen: { loaded: number; total: number | null; source: string }[] = [];
+    const { r } = await stream({ onProgress: (p) => seen.push(p) });
+    expect(r.source).toBe("cache");
+    expect(seen.length).toBeGreaterThanOrEqual(5);
+    expect(seen.every((p) => p.source === "cache" && p.total === SIZE)).toBe(true);
+    expect(seen.at(-1)!.loaded).toBe(SIZE);
+    // Every report counts more bytes than the one before.
+    expect(seen.every((p, i) => i === 0 || p.loaded > seen[i - 1]!.loaded)).toBe(true);
+    expect(ff.calls).toHaveLength(1);
+  });
+});

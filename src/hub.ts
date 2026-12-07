@@ -20,10 +20,24 @@ const VERIFIED_HEADER = "x-caldrix-verified";
 const DIGEST_HEADER = "x-caldrix-sha256";
 const ABSENT_HEADER = "x-caldrix-absent";
 
+/** One progress report of a file (`FetchOptions.onProgress`). */
+export interface Progress {
+  file: string;
+  loaded: number;
+  total: number | null;
+  source: "cache" | "network" | "store";
+}
+
 export interface FetchOptions {
   hubBaseUrl: string;
   offline: boolean;
-  onProgress?: (p: { file: string; loaded: number; total: number | null }) => void;
+  /**
+   * A file's progress: `loaded` bytes of it so far, of `total` (`null` when unknown), and `source`, where
+   * those bytes came from: `"network"` (the Hub's response), `"cache"` (a copy in Cache Storage, read and
+   * accepted) or `"store"` (a kept file, `streamBlob`). A cached copy that fails its check is fetched again,
+   * and that file's progress then starts over from 0 with `"network"`.
+   */
+  onProgress?: (p: Progress) => void;
   signal?: AbortSignal;
   /**
    * The file is optional: a 404 is remembered in the cache, so a later load (online or offline)
@@ -324,7 +338,7 @@ async function readBody(
         throw new BodyPastSize(`${file}: the body passed its pinned size, ${o.bytes} bytes`, o.bytes);
       }
       await each(r.value, offset);
-      o.onProgress?.({ file, loaded, total: d.total });
+      o.onProgress?.({ file, loaded, total: d.total, source: "network" });
     }
   } finally {
     reader.cancel().catch(() => undefined);
@@ -333,7 +347,7 @@ async function readBody(
   if (d.total !== null && d.total !== loaded && d.identity) {
     throw fetchFailed(file, `failed: Content-Length is ${d.total} but ${loaded} bytes arrived`);
   }
-  o.onProgress?.({ file, loaded, total: d.total });
+  o.onProgress?.({ file, loaded, total: d.total, source: "network" });
   return loaded;
 }
 
@@ -360,6 +374,11 @@ async function checkDigest(file: string, o: FetchOptions, etag: string | null, d
     verified = true;
   }
   return verified;
+}
+
+/** A whole cached copy `fetchFile` read and accepted: one progress report, every byte of it. */
+function cacheRead(file: string, o: FetchOptions, bytes: number): void {
+  o.onProgress?.({ file, loaded: bytes, total: bytes, source: "cache" });
 }
 
 /**
@@ -401,11 +420,15 @@ export async function fetchFile(
       // that digest was written is used as stored.
       const stored = cachedHeaders.get(DIGEST_HEADER);
       if (stored === null || (await sha256Hex(bytes)) === stored) {
+        cacheRead(file, o, bytes.byteLength);
         return { bytes, source: "cache", verified: cachedHeaders.get(VERIFIED_HEADER) === "1", cached: true };
       }
       changed = true;
     } else {
-      if ((await sha256Hex(bytes)) === o.sha256) return { bytes, source: "cache", verified: true, cached: true };
+      if ((await sha256Hex(bytes)) === o.sha256) {
+        cacheRead(file, o, bytes.byteLength);
+        return { bytes, source: "cache", verified: true, cached: true };
+      }
       pinFailed = true;
     }
     await dropFailedPin(l.cache, l.url);
@@ -672,11 +695,13 @@ export async function streamFile(repo: string, revision: string, file: string, o
   let pinFailed = false;
   // The cached copy, a whole entry or parts, read in order; each call reads it from its start.
   type Each = (bytes: Uint8Array, offset: number) => void | Promise<void>;
-  let cached: { read: (each: Each) => Promise<number>; verified: boolean } | undefined;
+  // `total`: a copy kept as parts knows its size from its index; a whole entry's is not read ahead.
+  let cached: { read: (each: Each) => Promise<number>; verified: boolean; total: number | null } | undefined;
   if (l.hit) {
     let hit: Response | undefined = l.hit;
     cached = {
       verified: l.hit.headers.get(VERIFIED_HEADER) === "1",
+      total: null,
       // The entry is matched again for a second read: a clone would buffer one branch whole.
       read: async (each) => {
         const h = hit ?? (await match(l.cache, l.url, file));
@@ -688,7 +713,7 @@ export async function streamFile(repo: string, revision: string, file: string, o
   } else if (l.parts) {
     const p = l.parts;
     if (await partsPresent(l.cache, l.url, p, file)) {
-      cached = { verified: p.headers.get(VERIFIED_HEADER) === "1", read: (each) => readParts(l.cache, l.url, p, file, o, each) };
+      cached = { verified: p.headers.get(VERIFIED_HEADER) === "1", total: p.bytes, read: (each) => readParts(l.cache, l.url, p, file, o, each) };
     } else {
       await dropFailedPin(l.cache, l.url);
     }
@@ -714,10 +739,16 @@ export async function streamFile(repo: string, revision: string, file: string, o
   if (cached) {
     // A part that goes missing once bytes were delivered cannot be answered by a fetch.
     const gone = (e: unknown) => (e instanceof MissingPart ? new ModelsError("backend", `reading ${file} from the cache failed: a part of it is gone`) : e);
+    const total = cached.total;
+    /** The delivering read's progress, after each chunk is delivered (a hashing read reports none). */
+    const reported = (c: Uint8Array, offset: number) => o.onProgress?.({ file, loaded: offset + c.byteLength, total, source: "cache" });
     if (o.sha256 === undefined) {
       let loaded: number;
       try {
-        loaded = await cached.read(o.onChunk);
+        loaded = await cached.read(async (c, offset) => {
+          await o.onChunk(c, offset);
+          reported(c, offset);
+        });
       } catch (e) {
         if (e instanceof MissingPart) await dropFailedPin(l.cache, l.url);
         throw gone(e);
@@ -736,6 +767,7 @@ export async function streamFile(repo: string, revision: string, file: string, o
         h.update(c);
         try {
           await o.onChunk(c, offset);
+          reported(c, offset);
         } catch (e) {
           callers = true;
           throw e;
@@ -1132,7 +1164,7 @@ export async function streamBlob(blob: Blob, file: string, o: StreamOptions): Pr
       loaded += r.value.byteLength;
       hasher.update(r.value);
       await o.onChunk(r.value, offset);
-      o.onProgress?.({ file, loaded, total: blob.size });
+      o.onProgress?.({ file, loaded, total: blob.size, source: "store" });
     }
   } finally {
     reader.cancel().catch(() => undefined);
