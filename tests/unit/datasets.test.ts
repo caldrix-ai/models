@@ -149,7 +149,8 @@ describe("fetchDatasetBranch", () => {
     const r401 = { status: 401, chunks: [text("no")], cancelled: false };
     ff.routes.set(BRANCH, r401);
     const a = await rejection(fetchDatasetBranch(REPO, net));
-    expect([a.kind, a.missing]).toEqual(["fetch", "not-found"]);
+    // A 401 is not "not there": the caller that rules on an absent directory must not take it for one.
+    expect([a.kind, a.missing]).toEqual(["fetch", undefined]);
     expect(a.message).toBe("the dataset org/data: the Hub answered HTTP 401: it does not exist, or it is private or gated (the browser sends no token)");
     expect(r401.cancelled).toBe(true);
     ff.routes.set(BRANCH, { status: 404, chunks: [text("no")] });
@@ -157,7 +158,8 @@ describe("fetchDatasetBranch", () => {
     expect([b.kind, b.missing]).toEqual(["fetch", "not-found"]);
     expect(b.message).toBe("the dataset org/data: the Hub has no Parquet conversion of it, or no such dataset (HTTP 404)");
     ff.routes.set(TREE, { status: 401 });
-    expect((await rejection(fetchDatasetTree(REPO, COMMIT, "", net))).message).toBe(a.message);
+    const ta = await rejection(fetchDatasetTree(REPO, COMMIT, "", net));
+    expect([ta.kind, ta.missing, ta.message]).toEqual(["fetch", undefined, a.message]);
     ff.routes.set(`${TREE}/default/train`, { status: 404 });
     const t = await rejection(fetchDatasetTree(REPO, COMMIT, "default/train", net));
     expect([t.kind, t.missing]).toEqual(["fetch", "not-found"]);
@@ -211,6 +213,20 @@ describe("fetchDatasetTree", () => {
     // A fragment is not sent.
     await fetchDatasetTree(REPO, COMMIT, "default", { ...net, page: `${next}#x` });
     expect(ff.calls.map((c) => c.url)).toEqual([next, next]);
+  });
+
+  it("a_pages_url_is_in_one_form_for_the_first_page_and_a_later_one", async () => {
+    const odd = { hubBaseUrl: "HTTP://Hub.Test:80/", offline: false };
+    const next = `${TREE}/default?cursor=abc`;
+    ff.routes.set(`${TREE}/default`, { chunks: [text("[1]")], headers: { link: `<${next}>; rel="next"` } });
+    ff.routes.set(next, { chunks: [text("[2]")] });
+    const first = await fetchDatasetTree(REPO, COMMIT, "default", odd);
+    expect(first.url).toBe(`${TREE}/default`);
+    const later = await fetchDatasetTree(REPO, COMMIT, "default", { ...odd, page: next });
+    expect(later.url).toBe(next);
+    // The same origin and path, exactly, and each request went to the address `url` says.
+    expect(later.url.split("?")[0]).toBe(first.url);
+    expect(ff.calls.map((c) => c.url)).toEqual([first.url, later.url]);
   });
 
   it("a_next_page_at_another_origin_or_path_is_refused_before_any_request", async () => {

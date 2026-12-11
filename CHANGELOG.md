@@ -15,6 +15,8 @@ Format after [Keep a Changelog](https://keepachangelog.com/); versions are indep
   `readDatasetRange`, which reads a span of a kept file from the cache alone, never from the network;
   `isDatasetCached`; and the addresses themselves, `datasetBranchUrl`, `datasetTreeUrl` and `datasetFileUrl`. No
   existing cache key changes.
+- A listing page's `url` is in one form for the first page and a later one (the address as the platform's `URL` writes
+  it: lower-case scheme and host, no default port), so a caller can hold a next page's address to the first's.
 
 ## 0.4.0 — 2026-12-07
 

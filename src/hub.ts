@@ -1251,7 +1251,6 @@ async function askDataset(
       new ModelsError(
         "fetch",
         `the dataset ${repo}: the Hub answered HTTP 401: it does not exist, or it is private or gated (the browser sends no token)`,
-        "not-found",
       ),
     );
   }
@@ -1295,9 +1294,10 @@ export async function fetchDatasetTree(
 ): Promise<DatasetPage> {
   const listing = datasetTreeUrl(repo, commit, dir, o.hubBaseUrl);
   const what = `the listing of ${dir === "" ? "the root" : JSON.stringify(dir)} of the dataset ${repo}`;
-  let url = listing;
+  // One form for the first page and a later one: the listing's address as `URL` writes it.
+  const own = new URL(listing);
+  let url = `${own.origin}${own.pathname}${own.search}`;
   if (o.page !== undefined) {
-    const own = new URL(listing);
     let next: URL | null = null;
     try {
       next = new URL(o.page);
