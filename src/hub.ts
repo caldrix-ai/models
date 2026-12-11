@@ -98,9 +98,9 @@ function reason(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** One URL path segment: no empty or dot segment, no separator, query, fragment, `%` escape or control character. */
-function segment(part: string, value: string): string {
-  if (
+/** Whether `value` is one URL path segment: not empty or a dot segment, with no separator, query, fragment, `%` escape or control character. */
+function safeSegment(value: string): boolean {
+  return !(
     value === "" ||
     value === "." ||
     value === ".." ||
@@ -108,7 +108,12 @@ function segment(part: string, value: string): string {
     /%[0-9a-fA-F]{2}/.test(value) ||
     // eslint-disable-next-line no-control-regex
     /[\u0000-\u001f\u007f]/.test(value)
-  ) {
+  );
+}
+
+/** One URL path segment (`safeSegment`), percent-encoded. */
+function segment(part: string, value: string): string {
+  if (!safeSegment(value)) {
     throw new ModelsError("validate", `${part} ${JSON.stringify(value)} is not a single safe path segment`);
   }
   return encodeURIComponent(value);
@@ -233,8 +238,8 @@ async function partsPresent(cache: Cache, url: string, p: Parted, file: string):
   return true;
 }
 
-async function lookup(repo: string, revision: string, file: string, o: FetchOptions): Promise<Lookup> {
-  const url = resolveUrl(repo, revision, file, o.hubBaseUrl);
+/** The cache side of the file kept under `url`, named `file` in messages. */
+async function lookup(url: string, file: string, o: FetchOptions): Promise<Lookup> {
   const cache = await openCache(file);
   let hit = await match(cache, url, file);
   const absent = (where: string) =>
@@ -394,7 +399,7 @@ export async function fetchFile(
   file: string,
   o: FetchOptions,
 ): Promise<FetchedFile> {
-  const l = await lookup(repo, revision, file, o);
+  const l = await lookup(resolveUrl(repo, revision, file, o.hubBaseUrl), file, o);
   let pinFailed = false;
   /** The cached copy is not the bytes its own digest names. */
   let changed = false;
@@ -690,8 +695,13 @@ function partedEntry(cache: Cache, url: string, verified: boolean, partBytes: nu
  * checks pass: a failure of any kind rejects the call and leaves no new entry, and removes none.
  */
 export async function streamFile(repo: string, revision: string, file: string, o: StreamOptions): Promise<StreamedFile> {
-  if (o.cache === false) return streamUncached(repo, revision, file, o);
-  const l = await lookup(repo, revision, file, o);
+  return streamAt(resolveUrl(repo, revision, file, o.hubBaseUrl), file, o);
+}
+
+/** `streamFile` of the file at `url` (its address on the Hub and its cache key), named `file` in messages and progress. */
+async function streamAt(url: string, file: string, o: StreamOptions): Promise<StreamedFile> {
+  if (o.cache === false) return streamUncached(url, file, o);
+  const l = await lookup(url, file, o);
   let pinFailed = false;
   // The cached copy, a whole entry or parts, read in order; each call reads it from its start.
   type Each = (bytes: Uint8Array, offset: number) => void | Promise<void>;
@@ -816,9 +826,8 @@ export async function streamFile(repo: string, revision: string, file: string, o
 }
 
 /** `streamFile` under `cache: false`: the network's bytes, checked, never kept. */
-async function streamUncached(repo: string, revision: string, file: string, o: StreamOptions): Promise<StreamedFile> {
+async function streamUncached(url: string, file: string, o: StreamOptions): Promise<StreamedFile> {
   if (o.offline) throw offlineUncached(file);
-  const url = resolveUrl(repo, revision, file, o.hubBaseUrl);
   const absent = (where: string) => new ModelsError("fetch", `fetching ${file} failed: HTTP 404${where}`, "not-found");
   const d = await download({ url, absent, noStore: true }, file, o);
   const hasher = o.hasher();
@@ -830,6 +839,50 @@ async function streamUncached(repo: string, revision: string, file: string, o: S
   if (o.signal?.aborted) throw fetchFailed(file, "was aborted");
   await o.onEnd?.();
   return { source: "network", verified, cached: false, loaded };
+}
+
+/** Refuses a range that is not a positive length from a non-negative start. */
+function checkRange(file: string, length: number, start: number): void {
+  if (!Number.isSafeInteger(length) || length <= 0) {
+    throw new ModelsError("request", `a range of ${length} bytes of ${file} is not a positive integer`);
+  }
+  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(start + length)) {
+    throw new ModelsError("request", `a range from byte ${start} of ${file} is not a non-negative integer`);
+  }
+}
+
+/**
+ * `length` bytes from `start` of the file kept under `url`, read from its cached copy (one entry, or
+ * the parts that hold the extent) with no request; `undefined` when the cache does not hold them.
+ */
+async function cachedRange(url: string, file: string, length: number, start: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  const cache = await openCache(file);
+  const hit = await match(cache, url, file);
+  if (hit && hit.headers.get(ABSENT_HEADER) !== "1") {
+    // The entry as a blob, sliced: only the asked extent is read, never the whole file.
+    const whole = await hit.blob();
+    if (whole.size >= start + length) return new Uint8Array(await whole.slice(start, start + length).arrayBuffer());
+  }
+  const parts = hit ? undefined : await matchIndex(cache, url, file);
+  if (parts && parts.bytes >= start + length) {
+    // From the parts that hold the extent, each sliced; a missing part is not the extent.
+    const out = new Uint8Array(length);
+    let filled = 0;
+    for (let i = Math.floor(start / parts.partBytes); filled < length; i++) {
+      const part = await match(cache, partUrl(url, parts.partBytes, i), file);
+      if (!part) break;
+      const extent = partExtent(parts, i);
+      const from = start + filled - extent.start;
+      const want = Math.min(extent.length - from, length - filled);
+      const piece = new Uint8Array(await (await part.blob()).slice(from, from + want).arrayBuffer());
+      // A part shorter than its extent is not the file's: nothing is filled in from the next one.
+      if (piece.byteLength !== want) break;
+      out.set(piece, filled);
+      filled += piece.byteLength;
+    }
+    if (filled === length) return out;
+  }
+  return undefined;
 }
 
 /**
@@ -849,36 +902,10 @@ export async function fetchRange(
   o: FetchOptions,
   start = 0,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  if (!Number.isSafeInteger(length) || length <= 0) {
-    throw new ModelsError("request", `a range of ${length} bytes of ${file} is not a positive integer`);
-  }
-  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(start + length)) {
-    throw new ModelsError("request", `a range from byte ${start} of ${file} is not a non-negative integer`);
-  }
+  checkRange(file, length, start);
   const url = resolveUrl(repo, revision, file, o.hubBaseUrl);
-  const cache = await openCache(file);
-  const hit = await match(cache, url, file);
-  if (hit && hit.headers.get(ABSENT_HEADER) !== "1") {
-    // The entry as a blob, sliced: only the asked extent is read, never the whole file.
-    const whole = await hit.blob();
-    if (whole.size >= start + length) return new Uint8Array(await whole.slice(start, start + length).arrayBuffer());
-  }
-  const parts = hit ? undefined : await matchIndex(cache, url, file);
-  if (parts && parts.bytes >= start + length) {
-    // From the parts that hold the extent, each sliced; a missing part falls through to the request.
-    const out = new Uint8Array(length);
-    let filled = 0;
-    for (let i = Math.floor(start / parts.partBytes); filled < length; i++) {
-      const part = await match(cache, partUrl(url, parts.partBytes, i), file);
-      if (!part) break;
-      const from = start + filled - partExtent(parts, i).start;
-      const piece = new Uint8Array(await (await part.blob()).slice(from, from + length - filled).arrayBuffer());
-      if (piece.byteLength === 0) break;
-      out.set(piece, filled);
-      filled += piece.byteLength;
-    }
-    if (filled === length) return out;
-  }
+  const cached = await cachedRange(url, file, length, start);
+  if (cached) return cached;
   if (o.offline) throw offlineUncached(file);
 
   const what = start === 0 ? `the first ${length} bytes` : `${length} bytes from byte ${start}`;
@@ -991,12 +1018,56 @@ export async function keepListing(repo: string, commit: string, bytes: Uint8Arra
  * names. A remembered absence is not the file.
  */
 export async function isCached(repo: string, revision: string, file: string, o: Pick<FetchOptions, "hubBaseUrl">): Promise<boolean> {
-  const url = resolveUrl(repo, revision, file, o.hubBaseUrl);
+  return cachedWhole(resolveUrl(repo, revision, file, o.hubBaseUrl), file);
+}
+
+/** Whether the file kept under `url` is in the cache whole. */
+async function cachedWhole(url: string, file: string): Promise<boolean> {
   const cache = await openCache(file);
   const hit = await match(cache, url, file);
   if (hit) return hit.headers.get(ABSENT_HEADER) !== "1";
   const parts = await matchIndex(cache, url, file);
   return parts !== undefined && (await partsPresent(cache, url, parts, file));
+}
+
+/**
+ * A body read whole under `cap`: one byte past it is `past()` and the rest is cancelled, not read.
+ * A read that fails, or an abort, is `failed(why)`.
+ */
+async function readCapped(
+  body: ReadableStream<Uint8Array>,
+  cap: number,
+  past: () => ModelsError,
+  failed: (why: string) => ModelsError,
+  signal: AbortSignal | undefined,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      let r: ReadableStreamReadResult<Uint8Array>;
+      try {
+        r = await reader.read();
+      } catch (e) {
+        throw failed(signal?.aborted ? "was aborted" : `failed: ${reason(e)}`);
+      }
+      if (r.done) break;
+      loaded += r.value.byteLength;
+      if (loaded > cap) throw past();
+      chunks.push(r.value);
+    }
+  } finally {
+    reader.cancel().catch(() => undefined);
+  }
+  if (signal?.aborted) throw failed("was aborted");
+  const bytes = new Uint8Array(loaded);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.byteLength;
+  }
+  return bytes;
 }
 
 export interface FetchedListing {
@@ -1078,40 +1149,220 @@ export async function fetchListing(
   }
   if (!res.ok || !res.body) refuse(failed(`failed: HTTP ${res.status}`));
 
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-  const reader = res.body!.getReader();
-  try {
-    for (;;) {
-      let r: ReadableStreamReadResult<Uint8Array>;
-      try {
-        r = await reader.read();
-      } catch (e) {
-        throw failed(o.signal?.aborted ? "was aborted" : `failed: ${reason(e)}`);
-      }
-      if (r.done) break;
-      loaded += r.value.byteLength;
-      if (loaded > LISTING_CAP) {
-        throw new ModelsError("validate", `${what} passed the 256 KiB (${LISTING_CAP}-byte) cap`);
-      }
-      chunks.push(r.value);
-    }
-  } finally {
-    reader.cancel().catch(() => undefined);
-  }
-  if (o.signal?.aborted) throw failed("was aborted");
-  const bytes = new Uint8Array(loaded);
-  let at = 0;
-  for (const c of chunks) {
-    bytes.set(c, at);
-    at += c.byteLength;
-  }
+  const bytes = await readCapped(res.body!, LISTING_CAP, () => new ModelsError("validate", `${what} passed the 256 KiB (${LISTING_CAP}-byte) cap`), failed, o.signal);
   try {
     await cache.put(url, new Response(bytes));
   } catch {
     // not cached: offline will not find it, but the call is good
   }
   return { bytes, source: "network" };
+}
+
+/** The most bytes read of the Hub's answer for a dataset's Parquet branch. */
+export const DATASET_BRANCH_CAP = 1048576;
+/** The most bytes read of one page of a dataset directory's listing. */
+export const DATASET_PAGE_CAP = 1048576;
+/** The most segments of a path inside a dataset. */
+const DATASET_PATH_SEGMENTS = 8;
+
+/** A safe segment with every byte outside the unreserved set written `%XX`, as the Hub's dataset routes are asked. */
+function datasetSegment(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/** `<base>[/api]/datasets/<owner>/<name>`: a dataset is named `owner/name`, each a safe segment. */
+function datasetBase(repo: string, hubBaseUrl: string, api: boolean): string {
+  const parts = repo.split("/");
+  if (parts.length !== 2 || !parts.every(safeSegment)) {
+    throw new ModelsError("validate", `the dataset name ${JSON.stringify(repo)} is not owner/name, each a single safe path segment`);
+  }
+  const base = hubBaseUrl.endsWith("/") ? hubBaseUrl.slice(0, -1) : hubBaseUrl;
+  return `${base}${api ? "/api" : ""}/datasets/${datasetSegment(parts[0])}/${datasetSegment(parts[1])}`;
+}
+
+function datasetCommit(commit: string): string {
+  if (!COMMIT.test(commit)) {
+    throw new ModelsError("request", `a dataset is read only at a commit (40 lowercase hex digits), not ${JSON.stringify(commit)}`);
+  }
+  return commit;
+}
+
+/** A path inside a dataset, each segment safe and encoded: `""` (the root, a directory only) or 1 to 8 segments. */
+function datasetPath(path: string, root: boolean): string {
+  if (path === "" && root) return "";
+  const parts = path.split("/");
+  if (!parts.every(safeSegment)) {
+    throw new ModelsError("validate", `the dataset path ${JSON.stringify(path)} is not a path of safe segments`);
+  }
+  if (parts.length > DATASET_PATH_SEGMENTS) {
+    throw new ModelsError("validate", `the dataset path ${JSON.stringify(path)} has ${parts.length} segments; at most ${DATASET_PATH_SEGMENTS} are read`);
+  }
+  return parts.map(datasetSegment).join("/");
+}
+
+/** Where the Hub says which commit a dataset's Parquet branch (`refs/convert/parquet`) is at. */
+export function datasetBranchUrl(repo: string, hubBaseUrl: string): string {
+  return `${datasetBase(repo, hubBaseUrl, true)}/revision/refs%2Fconvert%2Fparquet`;
+}
+
+/** Where the Hub lists one directory (`dir`; `""` is the root) of a dataset at `commit`. */
+export function datasetTreeUrl(repo: string, commit: string, dir: string, hubBaseUrl: string): string {
+  const base = `${datasetBase(repo, hubBaseUrl, true)}/tree/${datasetCommit(commit)}`;
+  const path = datasetPath(dir, true);
+  return path === "" ? base : `${base}/${path}`;
+}
+
+/** Where the Hub serves the file `path` of a dataset at `commit`: the address is also the file's cache key. */
+export function datasetFileUrl(repo: string, commit: string, path: string, hubBaseUrl: string): string {
+  return `${datasetBase(repo, hubBaseUrl, false)}/resolve/${datasetCommit(commit)}/${datasetPath(path, false)}`;
+}
+
+/**
+ * One answer of the Hub's about a dataset (`what`), read whole under `cap`: never cached, refused
+ * offline, and refused when it was redirected off the Hub's origin. `notFound` is the 404's reading.
+ */
+async function askDataset(
+  url: string,
+  what: string,
+  repo: string,
+  cap: number,
+  notFound: string,
+  o: Pick<FetchOptions, "hubBaseUrl" | "offline" | "signal">,
+): Promise<{ bytes: Uint8Array<ArrayBuffer>; link: string | null }> {
+  if (o.offline) throw new ModelsError("fetch", `${what} is never cached and offline is set`, "offline-uncached");
+  const failed = (why: string) => new ModelsError("fetch", `fetching ${what} ${why}`);
+  let res: Response;
+  try {
+    // Kept nowhere: not in Cache Storage, and not in the browser's HTTP cache (the branch moves).
+    res = await fetch(url, { signal: o.signal, cache: "no-store" });
+  } catch (e) {
+    throw failed(o.signal?.aborted ? "was aborted" : `failed: ${reason(e)}`);
+  }
+  const refuse = (e: ModelsError): never => {
+    res.body?.cancel().catch(() => undefined);
+    throw e;
+  };
+  const origin = new URL(o.hubBaseUrl).origin;
+  if (res.url && new URL(res.url).origin !== origin) {
+    refuse(new ModelsError("fetch", `${what} was redirected off ${origin} (to ${res.url})`));
+  }
+  if (res.status === 401) {
+    refuse(
+      new ModelsError(
+        "fetch",
+        `the dataset ${repo}: the Hub answered HTTP 401: it does not exist, or it is private or gated (the browser sends no token)`,
+        "not-found",
+      ),
+    );
+  }
+  if (res.status === 404) refuse(new ModelsError("fetch", `the dataset ${repo}: ${notFound} (HTTP 404)`, "not-found"));
+  if (!res.ok || !res.body) refuse(failed(`failed: HTTP ${res.status}`));
+  const bytes = await readCapped(res.body!, cap, () => new ModelsError("validate", `${what} passed the 1 MiB (${cap}-byte) cap`), failed, o.signal);
+  return { bytes, link: res.headers.get("link") };
+}
+
+/**
+ * The Hub's answer for a dataset's Parquet branch, as bytes: the caller parses it as hostile input
+ * for the commit the branch is at. Never cached (the branch moves); refused offline.
+ */
+export async function fetchDatasetBranch(repo: string, o: Pick<FetchOptions, "hubBaseUrl" | "offline" | "signal">): Promise<Uint8Array<ArrayBuffer>> {
+  const url = datasetBranchUrl(repo, o.hubBaseUrl);
+  const what = `the Parquet branch of the dataset ${repo}`;
+  return (await askDataset(url, what, repo, DATASET_BRANCH_CAP, "the Hub has no Parquet conversion of it, or no such dataset", o)).bytes;
+}
+
+/** One page of a dataset directory's listing. */
+export interface DatasetPage {
+  /** The page as the Hub sent it: the caller parses it as hostile input. */
+  bytes: Uint8Array<ArrayBuffer>;
+  /** The answer's `Link` header, which names the next page when there is one; `null` without one. */
+  link: string | null;
+  /** The address that was asked. */
+  url: string;
+}
+
+/**
+ * One page of the listing of a dataset's directory `dir` (`""`: its root) at `commit`, as bytes.
+ * The first page is asked at the listing's address; a later one at `page`, the address an earlier
+ * answer's `link` named, which is followed only when it is the listing's own address with another
+ * query: any other origin or path is refused before a request. Never cached; refused offline.
+ */
+export async function fetchDatasetTree(
+  repo: string,
+  commit: string,
+  dir: string,
+  o: Pick<FetchOptions, "hubBaseUrl" | "offline" | "signal"> & { page?: string },
+): Promise<DatasetPage> {
+  const listing = datasetTreeUrl(repo, commit, dir, o.hubBaseUrl);
+  const what = `the listing of ${dir === "" ? "the root" : JSON.stringify(dir)} of the dataset ${repo}`;
+  let url = listing;
+  if (o.page !== undefined) {
+    const own = new URL(listing);
+    let next: URL | null = null;
+    try {
+      next = new URL(o.page);
+    } catch {
+      // not an address: refused below
+    }
+    if (next === null || next.origin !== own.origin || next.pathname !== own.pathname || next.username !== "" || next.password !== "") {
+      throw new ModelsError("validate", `the next page of ${what}, ${JSON.stringify(o.page)}, is not at ${listing}`);
+    }
+    url = `${next.origin}${next.pathname}${next.search}`;
+  }
+  const notFound = dir === "" ? `no commit ${commit}` : `no directory ${JSON.stringify(dir)} at commit ${commit}`;
+  const { bytes, link } = await askDataset(url, what, repo, DATASET_PAGE_CAP, notFound, o);
+  return { bytes, link, url };
+}
+
+/**
+ * One file of a dataset at `commit`, streamed as {@link streamFile} streams a model file and kept in
+ * the same cache under its own address ({@link datasetFileUrl}). It is fetched only under both of
+ * the listing's pins, `o.sha256` and `o.bytes`, so no dataset file is cached unchecked; a cached
+ * copy is checked against the pin on every call. `o.cache: false` and `o.rememberAbsent` are refused.
+ */
+export async function streamDatasetFile(repo: string, commit: string, path: string, o: StreamOptions): Promise<StreamedFile> {
+  const url = datasetFileUrl(repo, commit, path, o.hubBaseUrl);
+  if (o.sha256 === undefined || o.bytes === undefined) {
+    throw new ModelsError("request", `${path}: a dataset file is fetched only under its listed sha256 and size (sha256 and bytes)`);
+  }
+  if (!Number.isSafeInteger(o.bytes) || o.bytes < 0) {
+    throw new ModelsError("request", `${path}: the listed size ${String(o.bytes)} is not a whole number of bytes`);
+  }
+  if (typeof o.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(o.sha256)) {
+    throw new ModelsError("request", `${path}: the listed sha256 ${JSON.stringify(o.sha256)} is not 64 lowercase hex digits`);
+  }
+  if (o.cache === false || o.rememberAbsent) {
+    throw new ModelsError("request", `${path}: a dataset file is always cached and never optional (cache: false and rememberAbsent are refused)`);
+  }
+  return streamAt(url, path, { pinnedBy: "listing", ...o });
+}
+
+/**
+ * `length` bytes from byte `start` of a dataset file, read from its cached copy only, the one
+ * {@link streamDatasetFile} checked: no request is ever made, and a file that is not in the cache
+ * whole (or an extent past its end) is refused by name.
+ */
+export async function readDatasetRange(
+  repo: string,
+  commit: string,
+  path: string,
+  length: number,
+  o: Pick<FetchOptions, "hubBaseUrl">,
+  start = 0,
+): Promise<Uint8Array<ArrayBuffer>> {
+  checkRange(path, length, start);
+  const url = datasetFileUrl(repo, commit, path, o.hubBaseUrl);
+  // Only a file that is in the cache whole is read: a copy that lost a part is no copy.
+  const cached = (await cachedWhole(url, path)) ? await cachedRange(url, path, length, start) : undefined;
+  if (!cached) {
+    throw new ModelsError("fetch", `${path}: bytes ${start} to ${start + length} are not in the cache; a dataset file is read only from its cached, checked copy`);
+  }
+  return cached;
+}
+
+/** Whether the dataset file `path` at `commit` is in the cache whole: one entry, or every part its index names. */
+export async function isDatasetCached(repo: string, commit: string, path: string, o: Pick<FetchOptions, "hubBaseUrl">): Promise<boolean> {
+  return cachedWhole(datasetFileUrl(repo, commit, path, o.hubBaseUrl), path);
 }
 
 /** Why a read of a kept file failed: an error's name and message (a browser's read errors are named). */

@@ -3,6 +3,19 @@
 Format after [Keep a Changelog](https://keepachangelog.com/); versions are independent semver, tagged
 `models-js-v<version>`.
 
+## 0.5.0 — 2026-12-11
+
+### Added
+
+- Datasets on the Hub, read from their Parquet conversion at one commit: `fetchDatasetBranch` (the Hub's answer naming
+  the commit the conversion is at) and `fetchDatasetTree` (one directory's listing, a page at a time, with the answer's
+  `Link` header; a next page is followed only at the listing's own address), both returned as bytes capped at 1 MiB
+  (`DATASET_BRANCH_CAP`, `DATASET_PAGE_CAP`) and never cached; `streamDatasetFile`, which streams one file under the
+  size and sha256 its listing gave and keeps it in Cache Storage under the file's own address on the Hub;
+  `readDatasetRange`, which reads a span of a kept file from the cache alone, never from the network;
+  `isDatasetCached`; and the addresses themselves, `datasetBranchUrl`, `datasetTreeUrl` and `datasetFileUrl`. No
+  existing cache key changes.
+
 ## 0.4.0 — 2026-12-07
 
 ### Added

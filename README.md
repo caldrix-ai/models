@@ -1,7 +1,7 @@
 # models.js
 
-`@caldrix-ai/models` fetches model files from Hugging Face in the browser, checks them, and keeps them in the browser's
-own storage. It resolves a repo at a revision (a branch, a tag or a commit), fetches its listing and its files, checks
+`@caldrix-ai/models` fetches model files (and a dataset's files) from Hugging Face in the browser, checks them, and
+keeps them in the browser's own storage. It resolves a repo at a revision (a branch, a tag or a commit), fetches its listing and its files, checks
 each file's sha256 against the one the Hub publishes, and keeps the bytes in Cache Storage so the next load is served
 from the disk, offline too. A large file is kept in parts. A file can be read whole, by byte range, or as a stream.
 
@@ -28,6 +28,35 @@ A large file can be streamed instead of read whole: `streamFile` hands it over a
 the sha256 you give it, and keeps it in Cache Storage for the next visit. Pass `cache: false` when you keep what you
 make of the bytes yourself (a model quantized from them, say): the file is then read from the network, checked the
 same way, and not kept.
+
+## Datasets
+
+A dataset on the Hub is read from its Parquet conversion (the branch `refs/convert/parquet`), at one commit:
+
+```ts
+import { fetchDatasetBranch, fetchDatasetTree, streamDatasetFile, readDatasetRange } from "@caldrix-ai/models";
+
+const branch = await fetchDatasetBranch("owner/name", hub); // bytes: JSON whose `sha` is the commit
+const page = await fetchDatasetTree("owner/name", commit, "default/train", hub); // bytes, and `link`
+await streamDatasetFile("owner/name", commit, "default/train/0000.parquet", { ...hub, hasher, onChunk, sha256, bytes });
+const footer = await readDatasetRange("owner/name", commit, "default/train/0000.parquet", 8, hub, size - 8);
+```
+
+- `fetchDatasetBranch` and `fetchDatasetTree` return what the Hub sent, as bytes capped at 1 MiB: parse them as
+  untrusted input. Neither is ever cached (by this package or by the browser), and both are refused when `offline` is set. A listing is one directory,
+  a page at a time: when `link` (the answer's `Link` header) names a next page, pass that address back as `page`. It
+  is followed only when it is the listing's own address with another query; any other origin or path is refused before
+  a request is made.
+- `streamDatasetFile` streams one file as `streamFile` does and keeps it in the same Cache Storage, under the file's
+  own address on the Hub. It is fetched only under both the size (`bytes`) and the sha256 its listing gave: a body past
+  that size or of another sha256 is refused and not kept, and a kept copy is checked against the sha256 on every call.
+  `cache: false` is refused.
+- `readDatasetRange` reads a span of a kept file from the cache alone and never from the network: a file that is not
+  kept, or is no longer kept whole, is refused by name, and so is a span past its end. `isDatasetCached` says whether a file is kept whole.
+
+A dataset is named `owner/name`; a revision other than a commit (40 lowercase hex digits) is refused, and so is a
+path with an empty, `.` or `..` segment, a `%` escape, or more than eight segments. Only public datasets are read:
+no token is sent. The package parses none of it: which files are a split's, and what is in them, is the caller's.
 
 ## Models made on the device
 
@@ -70,7 +99,7 @@ piece and to its sha256 after the last.
 
 ## Network
 
-The Hugging Face Hub, and only for the repo you name. `hubBaseUrl` names the Hub's origin (another one for a test server
+The Hugging Face Hub, and only for the repo or the dataset you name. `hubBaseUrl` names the Hub's origin (another one for a test server
 or a mirror); `offline: true` serves from the cache alone. Nothing else is contacted, and nothing is reported anywhere.
 
 ## Browsers
