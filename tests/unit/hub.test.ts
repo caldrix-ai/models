@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { BASE_TEXT_FILES, BodyPastSize, CACHE_NAME, GENERATION_CONFIG, LISTING_CAP, TOKENIZER_FILES, blobRange, fetchFile, fetchListing, fetchRange, isCached, keepListing, listingUrl, streamBlob, streamFile, type FetchOptions, type Hasher, type StreamOptions } from "../../src/hub";
+import { BASE_TEXT_FILES, BodyPastSize, CACHE_NAME, GENERATION_CONFIG, LISTING_CAP, TOKENIZER_FILES, blobRange, fetchFile, fetchListing, fetchRange, isCached, keepListing, keptRangeBytes, listingUrl, streamBlob, streamFile, type FetchOptions, type Hasher, type StreamOptions } from "../../src/hub";
 import { ModelsError } from "../../src/errors";
-import { PART_POLICY_URL, partUrl, writeIndex } from "../../src/parted";
+import { PART_BYTES, PART_POLICY_URL, partUrl, writeIndex } from "../../src/parted";
 import { FakeCaches, FakeFetch } from "./fake-fetch";
 
 const BASE = "http://hub.test";
@@ -591,6 +591,141 @@ describe("fetchRange", () => {
     const e = await rejection(range(4, { offline: true }));
     expect([e.kind, e.missing]).toEqual(["fetch", "offline-uncached"]);
     expect(ff.calls).toHaveLength(1);
+  });
+
+  describe("keep", () => {
+    /** `length` bytes from `start`, kept, each read's source recorded in `from`. */
+    const kept = (length: number, start: number, from: string[], extra: Partial<FetchOptions> = {}) =>
+      fetchRange("org/model", "main", "model.safetensors", length, opts({ keep: true, onRange: (f) => from.push(f), ...extra }), start);
+    const rangeKey = (start: number, length: number) => `${URL_A}?caldrix-range=${start}-${length}`;
+
+    it("a_kept_range_is_found_on_the_second_read_without_a_request", async () => {
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(2, 6)] });
+      const from: string[] = [];
+      expect(await kept(4, 2, from)).toEqual(BYTES.slice(2, 6));
+      expect(ff.calls.map((c) => [c.url, c.range])).toEqual([[URL_A, "bytes=2-5"]]);
+      // Its key is the file's own with the range in the query, never a fragment (a cache match ignores one).
+      const keys = [...caches.stores.get(CACHE_NAME)!.entries.keys()];
+      expect(keys).toEqual([rangeKey(2, 4)]);
+      expect(keys[0]).not.toContain("#");
+      // Read again, and offline: from the cache, with no request.
+      expect(await kept(4, 2, from)).toEqual(BYTES.slice(2, 6));
+      expect(await kept(4, 2, from, { offline: true })).toEqual(BYTES.slice(2, 6));
+      expect(ff.calls).toHaveLength(1);
+      expect(from).toEqual(["network", "cache", "cache"]);
+      // A read without `keep` is as before: the kept entry is not its source.
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(2, 6)] });
+      expect(await fetchRange("org/model", "main", "model.safetensors", 4, opts(), 2)).toEqual(BYTES.slice(2, 6));
+      expect(ff.calls).toHaveLength(2);
+    });
+
+    it("a_kept_range_of_the_wrong_length_is_dropped_and_refetched", async () => {
+      const cache = await caches.open(CACHE_NAME);
+      // A stored entry shorter, then longer, than its key's range: never used, dropped, read again.
+      for (const stored of [BYTES.slice(2, 5), BYTES.slice(2, 7)]) {
+        await cache.put(rangeKey(2, 4), new Response(stored));
+        ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(2, 6)] });
+        const from: string[] = [];
+        expect(await kept(4, 2, from)).toEqual(BYTES.slice(2, 6));
+        expect(from).toEqual(["network"]);
+        expect(new Uint8Array(await (await cache.match(rangeKey(2, 4)))!.arrayBuffer())).toEqual(BYTES.slice(2, 6));
+      }
+      expect(ff.calls).toHaveLength(2);
+      // Offline, a wrong-length entry is dropped and the range refused as not cached.
+      await cache.put(rangeKey(2, 4), new Response(BYTES.slice(2, 5)));
+      const e = await rejection(kept(4, 2, [], { offline: true }));
+      expect([e.kind, e.missing]).toEqual(["fetch", "offline-uncached"]);
+      expect(await cache.match(rangeKey(2, 4))).toBeUndefined();
+    });
+
+    it("two_ranges_of_one_file_do_not_collide", async () => {
+      const from: string[] = [];
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(0, 4)] });
+      expect(await kept(4, 0, from)).toEqual(BYTES.slice(0, 4));
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(4, 8)] });
+      expect(await kept(4, 4, from)).toEqual(BYTES.slice(4, 8));
+      // The same start at another length is another range.
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(0, 3)] });
+      expect(await kept(3, 0, from)).toEqual(BYTES.slice(0, 3));
+      expect(await kept(4, 0, from)).toEqual(BYTES.slice(0, 4));
+      expect(await kept(4, 4, from)).toEqual(BYTES.slice(4, 8));
+      expect(from).toEqual(["network", "network", "network", "cache", "cache"]);
+      expect([...caches.stores.get(CACHE_NAME)!.entries.keys()].sort()).toEqual([rangeKey(0, 3), rangeKey(0, 4), rangeKey(4, 4)].sort());
+    });
+
+    it("a_200_to_a_range_request_is_refused", async () => {
+      // From byte 0 too: a kept range is a 206 of the asked length, or nothing.
+      for (const start of [0, 2]) {
+        const route: { chunks: Uint8Array[]; cancelled?: boolean } = { chunks: [BYTES] };
+        ff.routes.set(URL_A, route);
+        const e = await rejection(kept(4, start, []));
+        expect(e.kind).toBe("fetch");
+        expect(e.message).toContain("model.safetensors");
+        expect(e.message).toContain("HTTP 200");
+        expect(route.cancelled).toBe(true);
+      }
+      // A 206 of another length is refused as before; nothing is kept.
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(2, 5)] });
+      expect((await rejection(kept(4, 2, []))).message).toContain("carried 3 bytes, not the 4 asked for");
+      expect(caches.size()).toBe(0);
+    });
+
+    it("keep_leaves_cache_name_and_the_part_size_alone", async () => {
+      expect(CACHE_NAME).toBe("caldrix.js");
+      expect(PART_BYTES).toBe(64 * 1024 * 1024);
+      // A kept range past the part size the cache takes is read and not written.
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(0, 8)] });
+      const from: string[] = [];
+      expect(await kept(8, 0, from, { startPartBytes: 4 })).toEqual(BYTES.slice(0, 8));
+      expect(caches.size()).toBe(0);
+      // One within it is written.
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(0, 4)] });
+      expect(await kept(4, 0, from, { startPartBytes: 4 })).toEqual(BYTES.slice(0, 4));
+      expect(caches.size()).toBe(1);
+      // A cache that refuses the write leaves the range read, unkept.
+      caches.stores.get(CACHE_NAME)!.failPut = new Error("refused");
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(4, 8)] });
+      expect(await kept(4, 4, from)).toEqual(BYTES.slice(4, 8));
+      expect(from).toEqual(["network", "network", "network"]);
+    });
+
+    it("a_refused_kept_range_teaches_a_smaller_part_size_and_keptRangeBytes_follows_it", async () => {
+      const KIB = 1024;
+      const start = 256 * KIB;
+      const big = Uint8Array.from({ length: 200 * KIB }, (_, k) => k % 251);
+      const cache = await caches.open(CACHE_NAME);
+      // No size learned yet: the start size.
+      expect(await keptRangeBytes({ startPartBytes: start })).toBe(start);
+      expect(await keptRangeBytes()).toBe(PART_BYTES);
+      // A cache that takes no entry past 100 KiB refuses the 200 KiB range: read, unkept, and the size halved below it.
+      cache.maxEntryBytes = 100 * KIB;
+      ff.routes.set(URL_A, { status: 206, chunks: [big] });
+      expect(await kept(big.byteLength, 0, [], { startPartBytes: start })).toEqual(big);
+      expect(await (await cache.match(PART_POLICY_URL))!.text()).toBe(String(128 * KIB));
+      expect(await keptRangeBytes({ startPartBytes: start })).toBe(128 * KIB);
+      // A range of that size is refused too, and teaches the next halving.
+      ff.routes.set(URL_A, { status: 206, chunks: [big.slice(0, 128 * KIB)] });
+      await kept(128 * KIB, 0, [], { startPartBytes: start });
+      expect(await keptRangeBytes({ startPartBytes: start })).toBe(64 * KIB);
+      // One of the learned size is kept, and read again from the cache.
+      ff.routes.set(URL_A, { status: 206, chunks: [big.slice(0, 64 * KIB)] });
+      const from: string[] = [];
+      await kept(64 * KIB, 0, from, { startPartBytes: start });
+      expect(await kept(64 * KIB, 0, from, { startPartBytes: start })).toEqual(big.slice(0, 64 * KIB));
+      expect(from).toEqual(["network", "cache"]);
+      expect(cache.entries.has(rangeKey(0, 64 * KIB))).toBe(true);
+    });
+
+    it("a_full_disk_teaches_no_part_size_and_keptRangeBytes_without_a_cache_is_the_start", async () => {
+      const cache = await caches.open(CACHE_NAME);
+      cache.failPut = Object.assign(new Error("full"), { name: "QuotaExceededError" });
+      ff.routes.set(URL_A, { status: 206, chunks: [BYTES.slice(0, 4)] });
+      expect(await kept(4, 0, [])).toEqual(BYTES.slice(0, 4));
+      expect(await cache.match(PART_POLICY_URL)).toBeUndefined();
+      vi.stubGlobal("caches", undefined);
+      expect(await keptRangeBytes({ startPartBytes: 4096 })).toBe(4096);
+      expect(await keptRangeBytes()).toBe(PART_BYTES);
+    });
   });
 });
 

@@ -19,6 +19,7 @@ export {
   fetchFile,
   fetchListing,
   fetchRange,
+  keptRangeBytes,
   isCached,
   isDatasetCached,
   keepListing,

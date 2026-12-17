@@ -1,6 +1,6 @@
 import { ModelsError } from "./errors";
 import { STORE } from "./store";
-import { dropEntries, growPartBytes, learnRefusal, partBytesFor, partExtent, partUrl, readIndex, writeIndex, type Parted } from "./parted";
+import { PART_BYTES, dropEntries, growPartBytes, learnRefusal, partBytesFor, partExtent, partUrl, readIndex, writeIndex, type Parted } from "./parted";
 
 /**
  * The Cache Storage cache every model file lives in, keyed by its Hub resolve URL: one entry for a
@@ -63,6 +63,17 @@ export interface FetchOptions {
    * also the most a probe grows the size back to.
    */
   startPartBytes?: number;
+  /**
+   * `fetchRange` only: the range is kept. A range read from the network (a `206` of exactly the asked
+   * length; any other answer, a `200` included, is refused) is written to the cache as an entry of its
+   * own, keyed by the file's address with the range in its query, and a later `fetchRange` of the same
+   * file and range with `keep` reads it with no request. A kept entry whose length is not the range's
+   * is dropped and the range read again. A range larger than the cache's part size is read and not
+   * written; a write the cache refuses leaves the range read and unkept.
+   */
+  keep?: boolean;
+  /** `fetchRange` only: called once a range is read, with where its bytes came from. */
+  onRange?: (from: "cache" | "network") => void;
 }
 
 /**
@@ -904,8 +915,12 @@ export async function fetchRange(
 ): Promise<Uint8Array<ArrayBuffer>> {
   checkRange(file, length, start);
   const url = resolveUrl(repo, revision, file, o.hubBaseUrl);
-  const cached = await cachedRange(url, file, length, start);
-  if (cached) return cached;
+  const keep = o.keep === true;
+  const cached = (await cachedRange(url, file, length, start)) ?? (keep ? await keptRange(url, file, length, start) : undefined);
+  if (cached) {
+    o.onRange?.("cache");
+    return cached;
+  }
   if (o.offline) throw offlineUncached(file);
 
   const what = start === 0 ? `the first ${length} bytes` : `${length} bytes from byte ${start}`;
@@ -922,6 +937,10 @@ export async function fetchRange(
   if (res.status === 200 && start !== 0) {
     res.body.cancel().catch(() => undefined);
     throw failed("failed: the server answered HTTP 200 (the whole file) to a range past its head");
+  }
+  if (res.status === 200 && keep) {
+    res.body.cancel().catch(() => undefined);
+    throw failed("failed: the server answered HTTP 200 (the whole file), not 206, to a range kept in the cache");
   }
   const out = new Uint8Array(length);
   let loaded = 0;
@@ -947,7 +966,69 @@ export async function fetchRange(
   if (o.signal?.aborted) throw failed("was aborted");
   if (loaded < length) throw failed(`failed: the HTTP ${res.status} answer carried ${loaded} bytes, not the ${length} asked for`);
   if (res.status === 206 && loaded > length) throw failed(`failed: the HTTP 206 answer carried more than the ${length} bytes asked for`);
+  if (keep) await keepRange(url, file, out, start, o);
+  o.onRange?.("network");
   return out;
+}
+
+/** The cache key of `length` bytes from `start` of the file kept under `url`: the range in the query, never a fragment. */
+const rangeUrl = (url: string, start: number, length: number): string => `${url}?caldrix-range=${start}-${length}`;
+
+/** A kept range (`FetchOptions.keep`) from the cache, or `undefined`; an entry of another length than its key's is dropped. */
+async function keptRange(url: string, file: string, length: number, start: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  const cache = await openCache(file);
+  const key = rangeUrl(url, start, length);
+  const hit = await match(cache, key, file);
+  if (!hit) return undefined;
+  let bytes: Uint8Array<ArrayBuffer> | undefined;
+  try {
+    bytes = new Uint8Array(await hit.arrayBuffer());
+  } catch {
+    bytes = undefined;
+  }
+  if (bytes !== undefined && bytes.byteLength === length) return bytes;
+  try {
+    await cache.delete(key);
+  } catch {
+    // not dropped: it is read and refused again next time
+  }
+  return undefined;
+}
+
+/** Writes a range read from the network as a kept entry, unless it is past the part size; a refused write is not an error. */
+async function keepRange(url: string, file: string, bytes: Uint8Array<ArrayBuffer>, start: number, o: FetchOptions): Promise<void> {
+  let cache: Cache;
+  let partBytes: number;
+  try {
+    cache = await openCache(file);
+    partBytes = await partBytesFor(cache, o.startPartBytes);
+  } catch {
+    return; // unkept: the next read of the range asks the network
+  }
+  if (bytes.byteLength > partBytes) return;
+  try {
+    // A 200 of the range's bytes: Cache Storage keeps no partial (206) answer.
+    await cache.put(rangeUrl(url, start, bytes.byteLength), new Response(bytes, { headers: { "x-caldrix-bytes": String(bytes.byteLength) } }));
+  } catch (e) {
+    // Unkept, and the cache learns from the refusal as from a refused part: the next range is asked at most the smaller size (`keptRangeBytes`).
+    await learnRefusal(cache, partBytes, e, bytes.byteLength);
+  }
+}
+
+/**
+ * The most bytes one kept range may have (`FetchOptions.keep`): the cache's part size, as this
+ * browser has learned it (a range past it is read and not kept). A caller that reads a long extent
+ * to keep asks it before each piece, as a refusal can lower it mid-read. `startPartBytes` as the
+ * fetches take it; with no cache to ask, that size.
+ */
+export async function keptRangeBytes(o: Pick<FetchOptions, "startPartBytes"> = {}): Promise<number> {
+  const start = o.startPartBytes ?? PART_BYTES;
+  if (typeof caches === "undefined") return start;
+  try {
+    return await partBytesFor(await caches.open(CACHE_NAME), start);
+  } catch {
+    return start;
+  }
 }
 
 /** The most listing bytes read: equal to the host's `caldrix_web::listing::LISTING_CAP` (256 << 10), so the host is never handed more than it accepts. */

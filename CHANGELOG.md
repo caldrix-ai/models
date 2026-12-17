@@ -3,6 +3,21 @@
 Format after [Keep a Changelog](https://keepachangelog.com/); versions are independent semver, tagged
 `models-js-v<version>`.
 
+## 0.6.0 — 2026-12-16
+
+### Added
+
+- `fetchRange` takes `keep`: a range read from the network (a `206` of exactly the asked length; any other answer, a
+  `200` included, is refused) is written to the cache as an entry of its own, keyed by the file's address with the
+  range in its query (`?caldrix-range=<start>-<length>`, so no existing cache key changes), and a later `fetchRange`
+  of the same file and range with `keep` reads it with no request. A kept entry whose length is not the range's is
+  dropped and the range read again. A range larger than the cache's part size is read and not written, and a write
+  the cache refuses is not an error: the range is read and unkept, and the cache learns a smaller part size from the
+  refusal as from a refused part.
+- `fetchRange` takes `onRange(from)`, called once a range is read, with `"cache"` or `"network"`.
+- `keptRangeBytes(opts?)`: the most bytes one kept range may have, the cache's part size as this browser has learned
+  it, for a caller that reads a long extent in pieces to keep.
+
 ## 0.5.0 — 2026-12-11
 
 ### Added
