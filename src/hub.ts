@@ -145,6 +145,15 @@ function resolveUrl(repo: string, revision: string, file: string, hubBaseUrl: st
   return `${base}/${repoPath}/resolve/${segment("revision", revision)}/${segment("file", file)}`;
 }
 
+/** `resolveUrl` of a file in a directory of the repo: `path`'s segments, each as `resolveUrl`'s `file`. */
+export function resolvePathUrl(repo: string, revision: string, path: string, hubBaseUrl: string): string {
+  const parts = path.split("/");
+  const last = parts.pop()!;
+  const url = resolveUrl(repo, revision, last, hubBaseUrl);
+  const dirs = parts.map((p) => `${segment("file", p)}/`).join("");
+  return `${url.slice(0, url.length - encodeURIComponent(last).length)}${dirs}${encodeURIComponent(last)}`;
+}
+
 /** `${hubBaseUrl}/api/models/${repo}[/revision/${revision}]?blobs=true`: the Hub's listing of a repo, each part validated then encoded. */
 export function listingUrl(repo: string, revision: string | null, hubBaseUrl: string): string {
   const repoPath = repo
@@ -177,7 +186,7 @@ async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   return hex(await crypto.subtle.digest("SHA-256", bytes));
 }
 
-function offlineUncached(file: string): ModelsError {
+export function offlineUncached(file: string): ModelsError {
   return new ModelsError("fetch", `${file} is not in the cache and offline is set`, "offline-uncached");
 }
 
@@ -330,7 +339,7 @@ async function download(
  * next read) once it is within the pinned size; then the abort and Content-Length checks. Returns the
  * byte count. A throw from `each` or `onProgress` is the caller's, not a fetch failure.
  */
-async function readBody(
+export async function readBody(
   d: Download,
   file: string,
   o: FetchOptions,
@@ -710,7 +719,7 @@ export async function streamFile(repo: string, revision: string, file: string, o
 }
 
 /** `streamFile` of the file at `url` (its address on the Hub and its cache key), named `file` in messages and progress. */
-async function streamAt(url: string, file: string, o: StreamOptions): Promise<StreamedFile> {
+export async function streamAt(url: string, file: string, o: StreamOptions): Promise<StreamedFile> {
   if (o.cache === false) return streamUncached(url, file, o);
   const l = await lookup(url, file, o);
   let pinFailed = false;
@@ -853,7 +862,7 @@ async function streamUncached(url: string, file: string, o: StreamOptions): Prom
 }
 
 /** Refuses a range that is not a positive length from a non-negative start. */
-function checkRange(file: string, length: number, start: number): void {
+export function checkRange(file: string, length: number, start: number): void {
   if (!Number.isSafeInteger(length) || length <= 0) {
     throw new ModelsError("request", `a range of ${length} bytes of ${file} is not a positive integer`);
   }

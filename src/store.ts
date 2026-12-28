@@ -15,6 +15,8 @@ export const STORE = {
   hubCache: "caldrix.js",
   /** The private file system path of the models made on the device, one directory per model. */
   made: "caldrix-ai/models",
+  /** The private file system path of the Hub's files kept for a worker to read in place (`kept.ts`). */
+  kept: "caldrix.js/kept",
 } as const;
 
 /** What the store records of a model made on the device. */
@@ -92,13 +94,13 @@ export interface SyncHandle {
   flush(): void;
   close(): void;
 }
-interface FileH {
+export interface FileH {
   readonly kind: "file";
   getFile(): Promise<File>;
   createSyncAccessHandle(): Promise<SyncHandle>;
   move(name: string): Promise<void>;
 }
-interface DirH {
+export interface DirH {
   readonly kind: "directory";
   getDirectoryHandle(name: string, opts?: { create?: boolean }): Promise<DirH>;
   getFileHandle(name: string, opts?: { create?: boolean }): Promise<FileH>;
@@ -145,11 +147,11 @@ export const RECORD_CAP = 64 * 1024;
 const RECORD = "model.json";
 const RECORD_PARTIAL = ".model.json.partial";
 const STRING_CAP = 1024;
-const SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+export const SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 
-const errName = (e: unknown): string | undefined =>
+export const errName = (e: unknown): string | undefined =>
   typeof e === "object" && e !== null && "name" in e ? String((e as { name: unknown }).name) : undefined;
 
 function segment(what: string, s: string): void {

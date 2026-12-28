@@ -97,6 +97,24 @@ record. A kept file is read like a Hub file: `blobRange(file, name, length, star
 `streamBlob(file, name, options)` for the whole of it a piece at a time, held to the record's size before the first
 piece and to its sha256 after the last.
 
+## Files kept for a worker
+
+`keepFile`, `keepRange` and `openKept` keep Hub files in the origin's private file system and read them in place,
+synchronously, from a dedicated worker.
+
+- `keepFile(repo, revision, file, { bytes, sha256 }, { hubBaseUrl, hasher })` streams a file and keeps it only when its
+  size and sha256 hold. A file already kept under the same size and sha256 is not fetched again. `hasher` makes an
+  incremental SHA-256, as `streamFile`'s does.
+- `keepRange(repo, revision, file, offset, length, { hubBaseUrl })` keeps one range. No digest checks a range: check
+  what you read from it.
+- `openKept(repo, revision, file)` gives `read(offset, length)` and `close()`. One reader of a file at a time: a file held
+  elsewhere is tried again for up to a second, then refused (`backend`). A read
+  of a ranged file lies within one kept range, and the reader's `bytes` is then the end of the last range, not the
+  file's size. A fourth argument, `{ offset, length }`, opens the one range kept as exactly that.
+- `listKept()` and `removeKept(repo, revision)` list and delete what is kept.
+
+A repo is `owner/name`; each part of a name is letters, digits, `.`, `_` or `-`, not starting with `.`.
+
 ## Network
 
 The Hugging Face Hub, and only for the repo or the dataset you name. `hubBaseUrl` names the Hub's origin (another one for a test server

@@ -52,3 +52,15 @@ export {
   type Reader,
   type SyncHandle,
 } from "./store";
+export {
+  keepFile,
+  keepRange,
+  listKept,
+  openKept,
+  removeKept,
+  type KeepFileOptions,
+  type KeepRangeOptions,
+  type KeptEntry,
+  type KeptPin,
+  type KeptReader,
+} from "./kept";

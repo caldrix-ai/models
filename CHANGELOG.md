@@ -3,6 +3,25 @@
 Format after [Keep a Changelog](https://keepachangelog.com/); versions are independent semver, tagged
 `models-js-v<version>`.
 
+## 0.7.0 — unreleased
+
+### Added
+
+- Hub files kept in the origin's private file system, for a dedicated worker that reads them in place. They are kept
+  under `caldrix.js/kept/<owner>/<name>/<revision>/<file>`; the Cache Storage entries and the made models are unchanged.
+  - `keepFile` streams a file, under a hidden name until its size and sha256 both hold; a file already kept under the
+    same size and sha256 is not fetched again. A download that is cut, fails its check or runs out of storage keeps nothing.
+  - `keepRange` keeps one range of a file, from a `206` of exactly its length (any other answer, a `200` included, is
+    refused as `fetch`). No digest checks a range: the caller holds what it reads.
+  - `openKept` gives a synchronous `read` over what is kept, held to its kept length when it is opened. With a fourth
+    argument, `{ offset, length }`, it opens the one range kept as exactly that, whatever became of the file's others.
+  - `listKept` and `removeKept` list and delete what is kept, by repo and revision.
+  - A file is held by one reader or writer at a time. One that is held is tried again for up to a second, since a worker
+    that was just ended frees its files a little later, and is then refused (`backend`, `... is open elsewhere`).
+  - Every refusal of a file or range names its repo beside it.
+  - A browser without the private file system, `createSyncAccessHandle` or `FileSystemFileHandle.move` is refused by name.
+- Types: `KeptPin`, `KeepFileOptions`, `KeepRangeOptions`, `KeptReader` and `KeptEntry`.
+
 ## 0.6.0 — 2026-12-16
 
 ### Added
